@@ -1107,6 +1107,7 @@ class BlockRegisterBlockFrames(TypedDict, total=False):
 
 
 class BlockRegisterBlockJob(TypedDict, total=False):
+    completion: NotRequired[RegisterJobCompletion | None]
     start: Required[HardwareRegisterIdleBits]
     status: NotRequired[HardwareRegisterIdleBits | None]
     stop: NotRequired[HardwareRegisterIdleBits | None]
@@ -5741,6 +5742,9 @@ class RegisterField(TypedDict, total=False):
 class RegisterFieldValue(TypedDict, total=False):
     name: Required[str]
     value: Required[int]
+
+
+type RegisterJobCompletion = Literal["clear_start_on_status", "hold_irq_until_reset"]
 
 
 class RegisterRange(TypedDict, total=False):

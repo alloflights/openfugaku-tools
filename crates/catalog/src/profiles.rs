@@ -1,7 +1,9 @@
 //! Declared body boards, device graphs and SoC register layouts.
 
 use crate::parts::Pin;
-pub use fujimod_catalog_run_inputs::{Contrast, EncoderLevels, EncoderOutputs, FocusImagingOptics};
+pub use fujimod_catalog_run_inputs::{
+    Contrast, EncoderLevels, EncoderOutputs, FocusImagingOptics, RegisterJobCompletion,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -1566,9 +1568,8 @@ pub struct RegisterBlockCommand {
     pub word: u64,
 }
 
-/// Job law of a register block: each start finishes one job after the
-/// declared ticks; the status bit is set and the level interrupt line is high
-/// until the status bit is written.
+/// Each start finishes one job after the declared ticks. By default a job
+/// with neither a status nor a stop bit pulses its interrupt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1578,13 +1579,15 @@ pub struct RegisterBlockJob {
     pub irq_route: u32,
     /// Start bit.
     pub start: RegisterIdleBits,
-    /// Status bit the job sets; writing it clears it. Without one the job
-    /// ends with an interrupt edge.
+    /// Status bit the job sets. Writing it clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<RegisterIdleBits>,
     /// Bit that stops the block; it reads back clear once written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<RegisterIdleBits>,
+    /// Override the default start-bit or interrupt behavior at completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<RegisterJobCompletion>,
     /// Device ticks a job takes.
     pub ticks: u64,
 }

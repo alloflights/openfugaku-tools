@@ -1049,6 +1049,9 @@ pub struct BlockRegisterBlockJob {
     /// Stop bit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<crate::profiles::RegisterIdleBits>,
+    /// Override the default start-bit or interrupt behavior at completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<crate::profiles::RegisterJobCompletion>,
     /// Device ticks a job takes.
     pub ticks: u64,
 }

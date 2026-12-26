@@ -403,6 +403,7 @@ fn block_register_layouts(
                     start: job.start.clone(),
                     status: job.status.clone(),
                     stop: job.stop.clone(),
+                    completion: job.completion,
                     irq_route: first_irq(block).unwrap_or_default() as u32,
                     ticks: job.ticks,
                 });
@@ -1465,6 +1466,9 @@ fn nodes(
             "start": bits(&job.start), "status": job.status.as_ref().map(bits),
             "stop": job.stop.as_ref().map(bits), "irq": job.irq_route, "ticks": job.ticks,
         })));
+        if let Some(completion) = block.job.as_ref().and_then(|job| job.completion) {
+            model["job"]["completion"] = json!(completion);
+        }
         model["fixed"] = json!(
             block
                 .fixed_words
@@ -2365,6 +2369,42 @@ mod tests {
                     .any(|block| block.base == 0xfffd_5000),
                 playback_display,
                 "{configuration} playback display block"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_two_declared_register_jobs_override_completion() {
+        let assets = assets();
+        for configuration in ["x100f-212", "xt20-211"] {
+            let resolved = ResolvedConfiguration::bundled(configuration).unwrap();
+            let assembly = assemble(
+                &resolved,
+                &Inputs {
+                    starts: &starts(),
+                    sub_cpu_registers: &[],
+                    assets: &assets,
+                    sensor_image: None,
+                },
+            )
+            .unwrap();
+            let overrides: BTreeMap<_, _> = assembly.devices["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|node| {
+                    let block = &node["model"];
+                    let completion = block["job"]["completion"].as_str()?;
+                    Some((block["base"].as_u64().unwrap(), completion))
+                })
+                .collect();
+            assert_eq!(
+                overrides,
+                BTreeMap::from([
+                    (0xfff7_0000, "clear_start_on_status"),
+                    (0xfffe_0000, "hold_irq_until_reset"),
+                ]),
+                "{configuration}"
             );
         }
     }

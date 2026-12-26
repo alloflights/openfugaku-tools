@@ -45,8 +45,9 @@
 //! again and its edge line pulses once, with nothing to acknowledge (XP4
 //! X-T3 5.11 0xfffa8000: 0x1091630 sets +0x04 bit 0 and returns, GIC 144's
 //! handler 0x1090e24 reads no register; 0x1091150 instead polls bit 0 back
-//! to 0). At 0xfffe0000 the line instead stays high until an external
-//! reset through the gate controller. What a job computes is not modeled.
+//! to 0). A block may instead hold its interrupt until an external reset.
+//! A job with a status bit may clear its start strobe on completion so that
+//! a later read-modify-write cannot accidentally start another transfer.
 //!
 //! A block may declare [`Command`]s: writing exactly a command's value to its
 //! word sets the declared field of a status word, which otherwise reads back
@@ -75,6 +76,7 @@
 //! A job may declare a [`MovieOutput`]: when it finishes, the padded I420 frame
 //! its registers point at is converted to RGBA and published to one host
 //! scanout (the X-T20 2.11 playback display engine 0xfffd5000).
+use fujimod_catalog_configuration::RegisterJobCompletion;
 use fujimod_emulator_devices::graphics::scanout::Frame;
 use fujimod_emulator_devices::{Cx, Device};
 use serde::{Deserialize, Serialize};
@@ -268,13 +270,6 @@ pub fn merge_blend(weights: [u32; 2], first: u8, second: u8) -> u8 {
 /// X-T20 2.11 playback display engine register window.
 pub const MOVIE_OUTPUT_BASE: u64 = 0xfffd_5000;
 
-// GIC 145 is acknowledged by a reset outside this block.
-const WINDOW_BASE: u64 = 0xfffe_0000;
-
-// On the XPP input block the driver starts a transfer with +4 bit 0,
-// then clears only bit 16 by read-modify-write during shutdown. Leaving
-// the strobe latched launches an extra transfer on that shutdown write.
-const INPUT_CONTROL_BASE: u64 = 0xfff7_0000;
 /// Host output index of the movie display, separate from the panel OSD output.
 pub const MOVIE_OUTPUT: usize = 1;
 const MOVIE_LUMA: u64 = 0x008;
@@ -492,6 +487,7 @@ pub struct Block {
     idle: Vec<(u64, u32)>,
     frames: Option<Frames>,
     job: Option<Job>,
+    job_completion: Option<RegisterJobCompletion>,
     work: Option<Work>,
     movie: Option<MovieOutput>,
     merge: Option<Merge>,
@@ -570,6 +566,7 @@ impl Block {
             idle,
             frames,
             job: None,
+            job_completion: None,
             work: None,
             movie: None,
             merge: None,
@@ -590,7 +587,28 @@ impl Block {
         })
     }
     /// One job per start, finished after the declared ticks.
-    pub fn with_job(mut self, job: Job) -> Result<Self, String> {
+    pub fn with_job(self, job: Job) -> Result<Self, String> {
+        self.with_job_completion(job, None)
+    }
+    /// Select a completion override only when its acknowledgement method applies.
+    pub fn with_job_completion(
+        mut self,
+        job: Job,
+        completion: Option<RegisterJobCompletion>,
+    ) -> Result<Self, String> {
+        match completion {
+            Some(RegisterJobCompletion::ClearStartOnStatus) if job.status.is_none() => {
+                return Err("Clearing the start strobe on status requires a status bit".into());
+            }
+            Some(RegisterJobCompletion::HoldIrqUntilReset)
+                if job.status.is_some() || job.stop.is_some() =>
+            {
+                return Err(
+                    "An externally reset interrupt cannot have a status or stop bit".into(),
+                );
+            }
+            _ => {}
+        }
         let bit = |(o, mask): (u64, u32)| o & 3 != 0 || o >= self.size || mask == 0;
         if self.frames.is_some()
             || bit(job.start)
@@ -610,6 +628,7 @@ impl Block {
             return Err("Invalid X-Processor Pro register block job".into());
         }
         self.job = Some(job);
+        self.job_completion = completion;
         Ok(self)
     }
     /// Scan the job's padded I420 frame to `output` when it finishes.
@@ -1592,15 +1611,14 @@ impl Device for Block {
                 }
                 self.state.jobs += 1;
                 if job.status.is_none() && job.stop.is_none() {
-                    // The 0xfffe0000 interrupt stays asserted until reset at 0xfff0a024.
                     self.clear_start(job.start);
                     cx.set_irq(job.irq, true);
-                    if self.base != WINDOW_BASE || job.irq != crate::resets::WINDOW_IRQ {
+                    if self.job_completion != Some(RegisterJobCompletion::HoldIrqUntilReset) {
                         cx.set_irq(job.irq, false);
                     }
                     return;
                 }
-                if self.base == INPUT_CONTROL_BASE {
+                if self.job_completion == Some(RegisterJobCompletion::ClearStartOnStatus) {
                     self.clear_start(job.start);
                 }
                 self.state.status |= job.status.map_or(1, |(_, mask)| mask);
@@ -2980,7 +2998,42 @@ mod tests {
         assert_eq!(read(&mut engine, &mut h, ENGINE), 1);
         assert_eq!(engine.state.jobs, 1);
         assert_eq!(engine.state.status, 0);
+        assert!(!h.levels[&(0, job.irq)]);
         assert_eq!(engine.next_deadline(10), None);
+    }
+
+    #[test]
+    fn completion_must_agree_with_the_acknowledgement_bits() {
+        use RegisterJobCompletion::{ClearStartOnStatus, HoldIrqUntilReset};
+        let block = || Block::new(0x4000, 32, vec![], None).unwrap();
+        let job = Job {
+            start: (0, 1),
+            status: None,
+            stop: None,
+            irq: 123,
+            ticks: 10,
+        };
+        assert!(
+            block()
+                .with_job_completion(job, Some(ClearStartOnStatus))
+                .is_err()
+        );
+        for incompatible in [
+            Job {
+                status: Some((4, 1)),
+                ..job
+            },
+            Job {
+                stop: Some((4, 1)),
+                ..job
+            },
+        ] {
+            assert!(
+                block()
+                    .with_job_completion(incompatible, Some(HoldIrqUntilReset))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -2988,22 +3041,26 @@ mod tests {
         use crate::resets::{Gates, WINDOW_IRQ};
         use fujimod_emulator_devices::test_host::advance;
         let mut gates = Gates::new(0xfff0_a000).unwrap();
-        let mut block = Block::new(WINDOW_BASE, 32, vec![(0, 1 << 16)], None)
+        let base = 0x4000;
+        let mut block = Block::new(base, 32, vec![(0, 1 << 16)], None)
             .unwrap()
-            .with_job(Job {
-                start: (0, 1),
-                status: None,
-                stop: None,
-                irq: WINDOW_IRQ,
-                ticks: 10,
-            })
+            .with_job_completion(
+                Job {
+                    start: (0, 1),
+                    status: None,
+                    stop: None,
+                    irq: WINDOW_IRQ,
+                    ticks: 10,
+                },
+                Some(RegisterJobCompletion::HoldIrqUntilReset),
+            )
             .unwrap();
         let mut h = TestHost::new();
         for cycle in 1..=2 {
             write(&mut gates, &mut h, 0xfff0_a024, 1 << 12);
-            write(&mut block, &mut h, WINDOW_BASE, 1);
+            write(&mut block, &mut h, base, 1);
             advance(&mut block, &mut h, cycle * 10);
-            assert_eq!(read(&mut block, &mut h, WINDOW_BASE), 1 << 16);
+            assert_eq!(read(&mut block, &mut h, base), 1 << 16);
             write(&mut gates, &mut h, 0xfff0_a024, (1 << 12) | 1);
             assert!(h.levels[&(0, WINDOW_IRQ)]);
             write(&mut gates, &mut h, 0xfff0_a024, 1);
@@ -3015,16 +3072,19 @@ mod tests {
     #[test]
     fn input_completion_keeps_enable_but_does_not_retrigger_on_disable() {
         use fujimod_emulator_devices::test_host::advance;
-        let base = INPUT_CONTROL_BASE;
+        let base = 0x4000;
         let mut block = Block::new(base, 0x134, vec![(0, 1)], None)
             .unwrap()
-            .with_job(Job {
-                start: (4, 1),
-                status: Some((0x108, 1)),
-                stop: None,
-                irq: 123,
-                ticks: 10,
-            })
+            .with_job_completion(
+                Job {
+                    start: (4, 1),
+                    status: Some((0x108, 1)),
+                    stop: None,
+                    irq: 123,
+                    ticks: 10,
+                },
+                Some(RegisterJobCompletion::ClearStartOnStatus),
+            )
             .unwrap();
         let mut h = TestHost::new();
         for cycle in 1..=2 {

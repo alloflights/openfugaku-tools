@@ -4629,6 +4629,17 @@
       "additionalProperties": false,
       "description": "Job law of a register block, with its interrupt line on the block.",
       "properties": {
+        "completion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegisterJobCompletion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override the default start-bit or interrupt behavior at completion."
+        },
         "start": {
           "$ref": "#/$defs/HardwareRegisterIdleBits",
           "description": "Start bit."
@@ -27259,6 +27270,21 @@
         "value"
       ],
       "type": "object"
+    },
+    "RegisterJobCompletion": {
+      "description": "Optional completion behavior for a register block's job.",
+      "oneOf": [
+        {
+          "const": "clear_start_on_status",
+          "description": "Clear the start strobe when setting the status bit.",
+          "type": "string"
+        },
+        {
+          "const": "hold_irq_until_reset",
+          "description": "Clear the start bit and leave the interrupt asserted for an external reset.",
+          "type": "string"
+        }
+      ]
     },
     "RegisterRange": {
       "additionalProperties": false,

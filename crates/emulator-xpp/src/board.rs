@@ -4,7 +4,7 @@ use crate::{
     adc, blocks, boot, clocks, display, dram, encoder, face, flash, h264, i2c, imaging, keys, lens,
     power, pulse_pads, resets, sd, serial, shutter, statistics, stepper, sync, timer, touch_xt20,
 };
-use fujimod_catalog_configuration::RunEngine;
+use fujimod_catalog_configuration::{RegisterJobCompletion, RunEngine};
 use fujimod_emulator::board::{
     self, Board, InterruptMap, InterruptRegisters,
     bus::{Bus, Mode},
@@ -224,11 +224,13 @@ pub struct HostImage {
 #[serde(deny_unknown_fields)]
 pub struct BlockJob {
     pub start: (u64, u32),
-    /// Absent: `stop` names the bit a write clears to acknowledge.
+    /// A write to this bit acknowledges a status interrupt.
     #[serde(default)]
     pub status: Option<(u64, u32)>,
     #[serde(default)]
     pub stop: Option<(u64, u32)>,
+    #[serde(default)]
+    pub completion: Option<RegisterJobCompletion>,
     pub irq: u32,
     pub ticks: u64,
 }
@@ -1257,13 +1259,16 @@ pub fn build_at_epoch(
                     model = model.with_published(words.clone());
                 }
                 if let Some(j) = job {
-                    model = model.with_job(blocks::Job {
-                        start: j.start,
-                        status: j.status,
-                        stop: j.stop,
-                        irq: j.irq,
-                        ticks: j.ticks,
-                    })?;
+                    model = model.with_job_completion(
+                        blocks::Job {
+                            start: j.start,
+                            status: j.status,
+                            stop: j.stop,
+                            irq: j.irq,
+                            ticks: j.ticks,
+                        },
+                        j.completion,
+                    )?;
                 }
                 if base == blocks::MOVIE_OUTPUT_BASE {
                     model = model.with_movie_output(blocks::MOVIE_OUTPUT)?;
