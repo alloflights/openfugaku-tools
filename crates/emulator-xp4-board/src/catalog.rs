@@ -399,6 +399,12 @@ impl Catalog {
         if let Some(bus) = self.firmware["dram_address_space"]["bus_limit_bytes"].as_u64() {
             out.insert("bus_dram_limit".into(), json!(bus));
         }
+        if let Some(regions) = self.firmware["dram_address_space"]["high_regions"]
+            .as_array()
+            .filter(|regions| !regions.is_empty())
+        {
+            out.insert("dram_high_regions".into(), json!(regions));
+        }
         let mut labels = self.firmware["installation"]["entry_labels"]
             .as_object()
             .into_iter()
@@ -1467,11 +1473,23 @@ pub fn definition(
     labels.sort_unstable();
     labels.dedup();
     fields.insert("labels".into(), json!(labels));
-    let regions: Vec<Value> = fields
+    let mut regions: Vec<Value> = fields
         .remove("boot_sram")
         .into_iter()
         .map(|sram| json!({"base": sram[0], "size": sram[1], "permissions": 7}))
         .collect();
+    if let Some(high_regions) = fields
+        .remove("dram_high_regions")
+        .and_then(|value| value.as_array().cloned())
+    {
+        for region in high_regions {
+            regions.push(json!({
+                "base": region["base"],
+                "size": region["size"],
+                "permissions": 7
+            }));
+        }
+    }
     fields.insert("memory_regions".into(), json!(regions));
     if registers.len() != fields["cores"].as_u64().unwrap_or(0) as usize {
         return Err("XP4 reset registers must name every processor".into());

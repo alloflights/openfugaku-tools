@@ -14,5 +14,4 @@ mod still;
 
 pub use definition::{Definition, NorImmutablePrefix};
 
-use fujimod_emulator_cpu::memory::Backing;
 use std::collections::BTreeMap;

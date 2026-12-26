@@ -105,7 +105,7 @@ pub fn build_at_epoch(
         .ok_or("XP4 requires an explicit configuration base")?;
     let gic_initial = definition.gic_initial.take();
     let parallel_windows = definition.parallel_windows;
-    let memory = memory::allocate(
+    let memory = memory::validate(
         std::mem::take(&mut definition.memory_regions),
         definition.ram_size,
     )?;
@@ -358,9 +358,9 @@ pub fn build_at_epoch(
     // the physical map holds no memory. No processor maps it. The processors'
     // device windows do not hide it: bus masters reach memory only, and the
     // X-T4's FILM SIMULATION BKT buffer runs from 0xf8d10000 across the still
-    // DSP's windows. One backing holds every span; it sits above the bus
-    // limit, so it does not alias the on-chip memories that share these bus
-    // addresses.
+    // DSP's windows. One backing holds every span; it sits above both the bus
+    // limit and every declared RAM region (including 40-bit high DRAM), so it
+    // does not alias on-chip memories or high physical DRAM.
     let bus_spans = match bus_dram {
         Some((start, limit)) => {
             let memories: Vec<(u64, u64)> = graph
@@ -369,7 +369,8 @@ pub fn build_at_epoch(
                 .map(|ram| (ram.base, ram.base + ram.size as u64))
                 .collect();
             let spans = bus_dram_spans(start, limit, &memories)?;
-            let mut physical = limit;
+            let backing_base = memories.iter().map(|&(_, end)| end).fold(limit, u64::max);
+            let mut physical = backing_base;
             for &(address, end) in &spans {
                 let size =
                     usize::try_from(end - address).map_err(|_| "XP4 bus DRAM exceeds the host")?;
@@ -383,18 +384,23 @@ pub fn build_at_epoch(
                     });
                 physical += size as u64;
             }
-            if physical > limit {
-                let size = usize::try_from(physical - limit)
+            if physical > backing_base {
+                let size = usize::try_from(physical - backing_base)
                     .map_err(|_| "XP4 bus DRAM exceeds the host")?;
-                graph.ram.push(factory::Ram { base: limit, size });
+                graph.ram.push(factory::Ram {
+                    base: backing_base,
+                    size,
+                });
             }
             spans
         }
         None => Vec::new(),
     };
     if device_space == DeviceSpace::Undeclared && mode == Mode::Discovery {
-        // Every page outside memory and the declared windows is hardware the
-        // discovery bus has yet to learn.
+        // Every page outside memory and the declared windows in the 32-bit
+        // untranslated physical space is hardware the discovery bus has yet to
+        // learn.
+        let low_space = 1u64 << 32;
         let mut used: Vec<(u64, u64)> = graph
             .ram
             .iter()
@@ -414,12 +420,18 @@ pub fn build_at_epoch(
                     .iter()
                     .map(|map| (map.address, map.address + map.size as u64)),
             )
-            .map(|(lo, hi)| (lo & !0xfff, (hi + 0xfff) & !0xfff))
+            .filter(|&(lo, _)| lo < low_space)
+            .map(|(lo, hi)| {
+                (
+                    lo & !0xfff,
+                    hi.min(low_space).saturating_add(0xfff) & !0xfff,
+                )
+            })
             .collect();
         used.sort_unstable();
         let mut next = 0u64;
         let mut gaps = Vec::new();
-        for (lo, hi) in used.into_iter().chain([(1 << 32, 1 << 32)]) {
+        for (lo, hi) in used.into_iter().chain([(low_space, low_space)]) {
             if next < lo {
                 gaps.push((next, lo));
             }

@@ -601,7 +601,7 @@ pub(crate) fn build(
         // region holds them (the boot ROM start keeps its SRAM there).
         let statistics_in_memory = ibuf.as_ref().is_some_and(|(_, _, _, sram, bank, _)| {
             memory.iter().any(|window| {
-                window.base <= *sram && sram + bank * 2 <= window.base + window.data.len() as u64
+                window.base <= *sram && sram + bank * 2 <= window.base + window.size as u64
             })
         });
         devices

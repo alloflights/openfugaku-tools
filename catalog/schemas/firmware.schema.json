@@ -3661,6 +3661,13 @@
             "null"
           ]
         },
+        "high_regions": {
+          "description": "Optional physical DRAM windows above 4 GiB (`>= 0x1_0000_0000`, within\n40-bit physical space), mapped for both processors and DMA masters.",
+          "items": {
+            "$ref": "#/$defs/RunDramHighRegion"
+          },
+          "type": "array"
+        },
         "limit_bytes": {
           "description": "Exclusive mapped DRAM address-space extent in bytes.",
           "format": "uint64",
@@ -3671,6 +3678,29 @@
       "required": [
         "limit_bytes",
         "basis"
+      ],
+      "type": "object"
+    },
+    "RunDramHighRegion": {
+      "additionalProperties": false,
+      "description": "One physical DRAM window above the 32-bit address space (for example,\na 40-bit Cortex-A7 supersection or LPAE buffer window), mapped for both\nprocessors and bus masters.",
+      "properties": {
+        "base": {
+          "description": "Page-aligned physical base address at or above 4 GiB (`0x1_0000_0000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "description": "Page-aligned size in bytes within the 40-bit physical address space.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "base",
+        "size"
       ],
       "type": "object"
     },

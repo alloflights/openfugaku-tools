@@ -16,7 +16,10 @@ get_filename_component(STAGING_PARENT "${OUTPUT_DIR}" DIRECTORY)
 # libatomic-only __atomic_*_8 calls, which Clang rejects as undeclared. Without
 # CONFIG_ATOMIC64 every 64-bit store-exclusive in a parallel translation exits
 # to EXCP_ATOMIC, which Unicorn never steps, so the instruction runs forever.
-set(patches translated-code-backing atomic64-probe)
+# vmem-translate-hwaddr: tlb_vaddr_to_paddr and cpu_virtual_to_physical return
+# the 64-bit hwaddr from CPUTLBEntry.paddr without truncating through 32-bit
+# target_ulong on ARMv7-A 40-bit supersection / LPAE translations.
+set(patches translated-code-backing atomic64-probe vmem-translate-hwaddr)
 if(WASM_GUESTS)
     list(APPEND patches wasm-guest-address wasm-block-budget)
 endif()

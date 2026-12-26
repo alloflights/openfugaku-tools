@@ -6820,7 +6820,13 @@ type RunCpuBackend = Literal["unicorn", "dynarmic"]
 class RunDramAddressSpace(TypedDict, total=False):
     basis: Required[str]
     bus_limit_bytes: NotRequired[int | None]
+    high_regions: NotRequired[list[RunDramHighRegion]]
     limit_bytes: Required[int]
+
+
+class RunDramHighRegion(TypedDict, total=False):
+    base: Required[int]
+    size: Required[int]
 
 
 class RunEncoderInput(TypedDict, total=False):

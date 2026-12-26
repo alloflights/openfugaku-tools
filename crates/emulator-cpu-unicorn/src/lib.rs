@@ -1509,7 +1509,7 @@ impl Cpu for Core {
             || permissions & !7 != 0
             || address
                 .checked_add(bytes as u64)
-                .is_none_or(|end| end > 1 << 32)
+                .is_none_or(|end| end > 1u64 << 40)
         {
             return Err("Unsupported physical window replacement".into());
         }
@@ -3175,6 +3175,75 @@ mod tests {
                 .contains("MMIO")
         );
         assert!(probe.accesses.is_empty());
+    }
+    #[test]
+    fn a7_supersection_maps_40_bit_physical_ram_above_4gib() {
+        const HIGH_PA: u64 = 0x1_6b00_0000;
+        const HIGH_VA: u32 = 0xe700_0000;
+
+        let library = library();
+        let cpu = library.open(Model::CortexA7, 4 * 1024 * 1024).unwrap();
+        cpu.map_zeroed(0, 0x8000, 7).unwrap();
+        cpu.map_zeroed(HIGH_PA, 0x4000, 7).unwrap();
+
+        // Identity-map VA 0..1 MiB via section entry 0 (AP=11, domain 0).
+        cpu.write_memory(0x4000, &(0x0000_0c02u32).to_le_bytes())
+            .unwrap();
+        // Map VA 0xe700_0000..0xe800_0000 via 16 MiB supersection -> PA 0x1_6b00_0000
+        // (PA[31:24]=0x6b, PA[35:32]=1 in bits 23:20, supersection bit 18, AP=11).
+        let supersection = 0x6b00_0000u32 | (1 << 20) | (1 << 18) | (3 << 10) | 2;
+        for index in 0..16u64 {
+            let entry_addr = 0x4000 + ((u64::from(HIGH_VA >> 20) + index) * 4);
+            cpu.write_memory(entry_addr, &supersection.to_le_bytes())
+                .unwrap();
+        }
+
+        // STR r2, [r1]; LDR r0, [r1]
+        let code: [u32; 2] = [0xe581_2000, 0xe591_0000];
+        let code_bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        cpu.write_memory(0x1000, &code_bytes).unwrap();
+        cpu.write_register(arm::CORE[1], &(HIGH_VA + 0x120).to_le_bytes())
+            .unwrap();
+        cpu.write_register(arm::CORE[2], &0xcafe_babeu32.to_le_bytes())
+            .unwrap();
+
+        // The Secure bank: a Cortex-A7 resets Secure (SCR.NS clear).
+        let cp = |crn| arm::Coprocessor {
+            cp: 15,
+            opc1: 0,
+            crn,
+            crm: 0,
+            opc2: 0,
+            secure: 1,
+            wide: false,
+        };
+        cpu.coprocessor(cp(2), Some(0x4000)).unwrap(); // TTBR0
+        cpu.coprocessor(cp(3), Some(0xffffffff)).unwrap(); // DACR
+        let sctlr = cpu.coprocessor(cp(1), None).unwrap();
+        cpu.coprocessor(cp(1), Some(sctlr | (1 << 23) | 1)).unwrap();
+
+        assert_eq!(
+            cpu.translate(u64::from(HIGH_VA + 0x120), Access::Write)
+                .unwrap(),
+            HIGH_PA + 0x120
+        );
+
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(2),
+        })
+        .unwrap();
+
+        assert_eq!(reg(&cpu, arm::CORE[0]), 0xcafe_babe);
+        let mut stored = [0u8; 4];
+        cpu.read_memory(HIGH_PA + 0x120, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 0xcafe_babe);
+        let mut virt = [0u8; 4];
+        cpu.read_virtual(u64::from(HIGH_VA + 0x120), Access::Read, &mut virt)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(virt), 0xcafe_babe);
     }
     #[test]
     fn virtual_reads_reuse_mapped_regions_until_mapping_changes() {

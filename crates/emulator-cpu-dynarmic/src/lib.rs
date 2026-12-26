@@ -92,17 +92,31 @@ impl Mapping {
     }
 }
 
-fn ram_window_end(address: u64, physical: u64, bytes: usize) -> Result<u64, String> {
+const CORTEX_A7_PHYSICAL_LIMIT: u64 = 1u64 << 40;
+
+fn ram_window_end(model: Model, address: u64, physical: u64, bytes: usize) -> Result<u64, String> {
+    let limit = if model == Model::CortexA7 {
+        CORTEX_A7_PHYSICAL_LIMIT
+    } else {
+        1u64 << 32
+    };
     let end = address
         .checked_add(bytes as u64)
         .ok_or("Dynarmic mapping overflows")?;
+    let physical_end = physical
+        .checked_add(bytes as u64)
+        .ok_or("Dynarmic physical mapping overflows")?;
     if bytes == 0
-        || end > 1 << 32
-        || physical.checked_add(bytes as u64).is_none()
+        || end > limit
+        || physical_end > limit
         || !address.is_multiple_of(4096)
         || !bytes.is_multiple_of(4096)
     {
-        return Err("Dynarmic requires a nonempty page-aligned 32-bit mapping".into());
+        return Err(if model == Model::CortexA7 {
+            "Dynarmic requires a nonempty page-aligned 40-bit Cortex-A7 mapping".into()
+        } else {
+            "Dynarmic requires a nonempty page-aligned 32-bit mapping".into()
+        });
     }
     Ok(end)
 }
@@ -4811,7 +4825,7 @@ impl Cpu for Core {
         backing: NonNull<u8>,
     ) -> Result<(), String> {
         let canonical_base = physical;
-        ram_window_end(address, canonical_base, bytes)?;
+        ram_window_end(self.model, address, canonical_base, bytes)?;
         // The same backing mapped again in the same place changes nothing.
         if let Some(&Mapping::Backing {
             bytes: mapped,
@@ -4849,7 +4863,7 @@ impl Cpu for Core {
         if self.run_limit.get().is_some() {
             return Err("physical replacement requires a stopped Dynarmic processor".into());
         }
-        let end = ram_window_end(address, physical, bytes)?;
+        let end = ram_window_end(self.model, address, physical, bytes)?;
         let owned = self.owned.borrow();
         let mut maps = self.shared.mappings.borrow_mut();
         let mut previous = Vec::new();
@@ -7129,6 +7143,75 @@ mod tests {
         })
         .unwrap();
         assert_eq!(unsafe { ffi::dynarmic_get_reg(cpu.inst, 0) }, 0x7856_3412);
+    }
+
+    #[test]
+    fn a7_supersection_maps_40_bit_physical_ram_above_4gib() {
+        const HIGH_PA: u64 = 0x1_6b00_0000;
+        const HIGH_VA: u32 = 0xe700_0000;
+
+        let cpu = Core::new(Model::CortexA7).unwrap();
+        cpu.map_zeroed(0, 0x8000, 7).unwrap();
+        cpu.map_zeroed(HIGH_PA, 0x4000, 7).unwrap();
+
+        // Identity-map VA 0..1 MiB via section entry 0 (AP=11, domain 0).
+        cpu.write_memory(0x4000, &(0x0000_0c02u32).to_le_bytes())
+            .unwrap();
+        // Map VA 0xe700_0000..0xe800_0000 via 16 MiB supersection -> PA 0x1_6b00_0000
+        // (PA[31:24]=0x6b, PA[35:32]=1 in bits 23:20, supersection bit 18, AP=11).
+        let supersection = 0x6b00_0000u32 | (1 << 20) | (1 << 18) | (3 << 10) | 2;
+        for index in 0..16u64 {
+            let entry_addr = 0x4000 + ((u64::from(HIGH_VA >> 20) + index) * 4);
+            cpu.write_memory(entry_addr, &supersection.to_le_bytes())
+                .unwrap();
+        }
+
+        // STR r2, [r1]; LDR r0, [r1]
+        let code: [u32; 2] = [0xe581_2000, 0xe591_0000];
+        let code_bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        cpu.write_memory(0x1000, &code_bytes).unwrap();
+        cpu.write_register(arm::CORE[1], &(HIGH_VA + 0x120).to_le_bytes())
+            .unwrap();
+        cpu.write_register(arm::CORE[2], &0xcafe_babeu32.to_le_bytes())
+            .unwrap();
+
+        let cp = |crn| arm::Coprocessor {
+            cp: 15,
+            crn,
+            crm: 0,
+            opc1: 0,
+            opc2: 0,
+            secure: 0,
+            wide: false,
+        };
+        cpu.coprocessor(cp(2), Some(0x4000)).unwrap();
+        cpu.coprocessor(cp(3), Some(1)).unwrap();
+        cpu.coprocessor(cp(1), Some(0x0080_0001)).unwrap();
+
+        assert_eq!(
+            cpu.translate(u64::from(HIGH_VA + 0x120), Access::Write)
+                .unwrap(),
+            HIGH_PA + 0x120
+        );
+
+        cpu.run(Run {
+            begin: 0x1000,
+            until: None,
+            watchdog_us: 0,
+            instructions: Some(2),
+        })
+        .unwrap();
+
+        assert_eq!(unsafe { ffi::dynarmic_get_reg(cpu.inst, 0) }, 0xcafe_babe);
+        let mut stored = [0u8; 4];
+        cpu.read_memory(HIGH_PA + 0x120, &mut stored).unwrap();
+        assert_eq!(u32::from_le_bytes(stored), 0xcafe_babe);
+
+        // 32-bit targets still refuse mappings above 4 GiB.
+        for model in [Model::CortexM4, Model::CortexR5F] {
+            let core32 = Core::new(model).unwrap();
+            assert!(core32.map_zeroed(HIGH_PA, 0x4000, 7).is_err());
+        }
     }
     #[test]
     fn new_peer_code_watch_keeps_unrelated_inline_pages() {

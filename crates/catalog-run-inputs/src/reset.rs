@@ -3,6 +3,25 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// One physical DRAM window above the 32-bit address space (for example,
+/// a 40-bit Cortex-A7 supersection or LPAE buffer window), mapped for both
+/// processors and bus masters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub struct RunDramHighRegion {
+    /// Page-aligned physical base address at or above 4 GiB (`0x1_0000_0000`).
+    pub base: u64,
+    /// Page-aligned size in bytes within the 40-bit physical address space.
+    pub size: u64,
+}
+
 /// Run-specific software-visible DRAM mapping extent and its evidence basis.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -23,6 +42,10 @@ pub struct RunDramAddressSpace {
     /// windows too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bus_limit_bytes: Option<u64>,
+    /// Optional physical DRAM windows above 4 GiB (`>= 0x1_0000_0000`, within
+    /// 40-bit physical space), mapped for both processors and DMA masters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_regions: Vec<RunDramHighRegion>,
     /// Source and limits for this modeled mapping extent.
     pub basis: String,
 }
@@ -42,6 +65,25 @@ impl RunDramAddressSpace {
             return Err(
                 "DRAM bus limit must be page-aligned and above the address-space limit".into(),
             );
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(self.high_regions.len());
+        for region in &self.high_regions {
+            let end = region.base.checked_add(region.size);
+            if region.size == 0
+                || !region.base.is_multiple_of(4096)
+                || !region.size.is_multiple_of(4096)
+                || region.base < 1u64 << 32
+                || !end.is_some_and(|end| end <= 1u64 << 40)
+            {
+                return Err(
+                    "DRAM high region must be page-aligned within 4 GiB..1 TiB (40-bit PA)".into(),
+                );
+            }
+            let end = end.unwrap();
+            if ranges.iter().any(|&(lo, hi)| region.base < hi && lo < end) {
+                return Err("DRAM high regions must not overlap".into());
+            }
+            ranges.push((region.base, end));
         }
         Ok(())
     }
@@ -619,12 +661,13 @@ pub struct RunSdClockSteps {
 
 #[cfg(test)]
 mod dram_address_space_tests {
-    use super::RunDramAddressSpace;
+    use super::{RunDramAddressSpace, RunDramHighRegion};
 
     fn space(limit_bytes: u64, bus_limit_bytes: Option<u64>) -> RunDramAddressSpace {
         RunDramAddressSpace {
             limit_bytes,
             bus_limit_bytes,
+            high_regions: Vec::new(),
             basis: "test".into(),
         }
     }
@@ -642,10 +685,62 @@ mod dram_address_space_tests {
         let parsed: RunDramAddressSpace =
             serde_json::from_str(r#"{"limit_bytes": 4096, "basis": "b"}"#).unwrap();
         assert_eq!(parsed.bus_limit_bytes, None);
-        assert!(
-            !serde_json::to_string(&parsed)
-                .unwrap()
-                .contains("bus_limit_bytes")
-        );
+        assert!(parsed.high_regions.is_empty());
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!encoded.contains("bus_limit_bytes"));
+        assert!(!encoded.contains("high_regions"));
+    }
+
+    #[test]
+    fn high_regions_must_be_page_aligned_non_overlapping_40_bit_windows_above_4gib() {
+        let mut valid = space(0xf000_0000, Some(0x1_0000_0000));
+        valid.high_regions = vec![
+            RunDramHighRegion {
+                base: 0x1_0000_0000,
+                size: 0x8000_0000,
+            },
+            RunDramHighRegion {
+                base: 0x1_8000_0000,
+                size: 0x1000_0000,
+            },
+        ];
+        assert!(valid.validate().is_ok());
+
+        for bad in [
+            vec![RunDramHighRegion {
+                base: 0xf000_0000,
+                size: 0x1000,
+            }],
+            vec![RunDramHighRegion {
+                base: 0x1_0000_0000,
+                size: 0,
+            }],
+            vec![RunDramHighRegion {
+                base: 0x1_0000_0004,
+                size: 0x1000,
+            }],
+            vec![RunDramHighRegion {
+                base: 0x1_0000_0000,
+                size: 0x1004,
+            }],
+            vec![RunDramHighRegion {
+                base: (1u64 << 40) - 0x1000,
+                size: 0x2000,
+            }],
+            vec![
+                RunDramHighRegion {
+                    base: 0x1_6b00_0000,
+                    size: 0x0200_0000,
+                },
+                RunDramHighRegion {
+                    base: 0x1_6c00_0000,
+                    size: 0x0200_0000,
+                },
+            ],
+        ] {
+            let mut invalid = space(0xf000_0000, Some(0x1_0000_0000));
+            invalid.high_regions = bad;
+            assert!(invalid.validate().is_err());
+        }
     }
 }
