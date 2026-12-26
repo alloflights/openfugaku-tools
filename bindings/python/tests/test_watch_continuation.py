@@ -1,4 +1,4 @@
-"""Real native store stops and checkpoint replay through the Python API."""
+"""Native store stops, PC watches and checkpoint replay through the Python API."""
 
 import json
 import struct
@@ -192,6 +192,22 @@ def test_native_watches_preserve_counts_ticks_and_complete_state(quantum: int) -
         assert json.loads(machine.native.read_set_end()) == dict(
             stores=[[0x12000, 0x12004]], devices=[], contacts=False
         )
+
+
+@pytest.mark.parametrize("quantum", [1, 7, 64])
+def test_pc_watch_records_the_first_entry_or_every_entry(quantum: int) -> None:
+    def counts(*, every_entry: bool) -> list[int]:
+        with board(quantum) as machine:
+            machine.native.watch_pcs([0x10000], every_entry=every_entry)
+            machine.run(30)
+            entries = json.loads(machine.native.pc_entries())
+        assert all(entry["pc"] == 0x10000 for entry in entries)
+        return [entry["instructions"][0] for entry in entries]
+
+    every = counts(every_entry=True)
+    # The program loops back to 0x10000 every three instructions.
+    assert [count - every[0] for count in every] == list(range(0, 30, 3))
+    assert counts(every_entry=False) == every[:1]
 
 
 def test_native_device_publication_stops_and_read_sets_resolve_graph_names() -> None:

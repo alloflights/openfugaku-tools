@@ -40,6 +40,7 @@ mod observation_schedule_tests;
 #[cfg(test)]
 mod observation_tests;
 mod observe;
+pub use observe::WatchEntries;
 #[cfg(not(target_os = "emscripten"))]
 mod parallel_bus;
 mod poll_loops;

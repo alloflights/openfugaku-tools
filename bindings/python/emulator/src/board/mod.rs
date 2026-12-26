@@ -20,7 +20,7 @@ mod run;
 mod storage;
 use device::{Adapters, Failures, Object};
 use fujimod_emulator::board::{
-    Board as ExecutionBoard, InterruptMap,
+    Board as ExecutionBoard, InterruptMap, WatchEntries,
     bus::{Bus, Mode},
     factory,
 };
@@ -1343,8 +1343,18 @@ impl Board {
             .serial_backup_power_lost(node, route)
             .map_err(error)
     }
-    fn watch_pcs(&mut self, addresses: Vec<u64>) -> PyResult<()> {
-        self.board_mut()?.watch_pcs(&addresses).map_err(error)
+    /// Record each processor's first entry of each address, or with
+    /// `every_entry` every entry in order, up to 200,000 records.
+    #[pyo3(signature = (addresses, *, every_entry=false))]
+    fn watch_pcs(&mut self, addresses: Vec<u64>, every_entry: bool) -> PyResult<()> {
+        let record = if every_entry {
+            WatchEntries::Every
+        } else {
+            WatchEntries::First
+        };
+        self.board_mut()?
+            .watch_pcs(&addresses, record)
+            .map_err(error)
     }
     fn pc_entries(&self) -> PyResult<String> {
         serde_json::to_string(&self.board()?.pc_entries()).map_err(|e| error(e.to_string()))

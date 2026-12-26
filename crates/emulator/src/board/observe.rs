@@ -80,15 +80,28 @@ fn watch_hash_ranges() -> Vec<(u64, u64)> {
         })
         .collect()
 }
+/// Which entries of its addresses a PC watch records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchEntries {
+    /// Each processor's first entry of each address. A hook is removed once
+    /// it has nothing left to record.
+    First,
+    /// Every entry of every processor, in the order they are observed,
+    /// until the board holds 200,000 records (`MAX_ENTRY_RECORDS`). The
+    /// hooks stay installed.
+    Every,
+}
+/// Records a board holds before its watches of every entry stop recording.
+const MAX_ENTRY_RECORDS: usize = 200_000;
 pub(super) struct Watch {
     state: Weak<RefCell<State>>,
     cpus: Weak<Vec<Rc<dyn Cpu>>>,
     entries: Rc<RefCell<Entries>>,
     core: usize,
     addresses: Vec<u64>,
-    /// `XT5_WATCH_ALL`, read once when the watch is installed: record every
-    /// entry (bounded), keyed by a sequence number.
-    all: bool,
+    /// `WatchEntries::Every`: record every entry (bounded), keyed by a
+    /// sequence number, instead of this processor's first.
+    every_entry: bool,
     /// Set by each first entry, so the board drops the hooks that have
     /// nothing left to record (`Board::sync_watch_hooks`).
     recorded: Rc<Cell<bool>>,
@@ -158,9 +171,9 @@ unsafe fn entered_among(pc: u64, size: u32, data: *mut c_void) {
 unsafe fn entered(pc: u64, _: u32, data: *mut c_void) {
     let watch = unsafe { &*data.cast::<Watch>() };
     let mut entries = watch.entries.borrow_mut();
-    let key = if watch.all {
+    let key = if watch.every_entry {
         let n = entries.0.len();
-        if n >= 200_000 {
+        if n >= MAX_ENTRY_RECORDS {
             return;
         }
         (watch.core + 16 * (n + 1), pc)
@@ -249,8 +262,8 @@ unsafe fn entered(pc: u64, _: u32, data: *mut c_void) {
     entries.0.insert(key, record);
     drop(entries);
     drop(state);
-    // Every entry keeps being recorded with XT5_WATCH_ALL.
-    if !watch.all {
+    // A watch of every entry keeps its hooks.
+    if !watch.every_entry {
         if let Some(cell) = watch.single_hooks.borrow().get(&pc).cloned()
             && let Some(hook) = cell.take()
         {
@@ -276,10 +289,11 @@ impl Board {
             .map(|w| (w.core, w.addresses.clone()))
             .collect()
     }
-    /// Observe selected instruction entries once per processor, at most
-    /// `MAX_WATCHED_PCS` in all. Host inspection never installs a replacement
-    /// instruction or authorizes device effects.
-    pub fn watch_pcs(&mut self, addresses: &[u64]) -> Result<(), String> {
+    /// Observe selected instruction entries on every processor, at most
+    /// `MAX_WATCHED_PCS` addresses in all: each processor's first entry of
+    /// each address, or every entry (`record`). Host inspection never
+    /// installs a replacement instruction or authorizes device effects.
+    pub fn watch_pcs(&mut self, addresses: &[u64], record: WatchEntries) -> Result<(), String> {
         if addresses.is_empty() {
             return Ok(());
         }
@@ -297,8 +311,8 @@ impl Board {
                 "PC witnesses require new sorted unique addresses within the total bound".into(),
             );
         }
-        let all = std::env::var_os("XT5_WATCH_ALL").is_some();
-        let immediate_remove = self.parallel_window_ticks.is_some() && !all;
+        let every_entry = record == WatchEntries::Every;
+        let immediate_remove = self.parallel_window_ticks.is_some() && !every_entry;
         let position = self.hooks.len();
         for core in 0..self.cpus.len() {
             let watch = Box::new(Watch {
@@ -307,7 +321,7 @@ impl Board {
                 entries: self.entries.clone(),
                 core,
                 addresses: addresses.to_vec(),
-                all,
+                every_entry,
                 recorded: self.watch_recorded.clone(),
                 single_hooks: RefCell::new(BTreeMap::new()),
             });
@@ -381,7 +395,7 @@ impl Board {
                 watch, span, range, ..
             } = self.watch_hooks[index];
             let watch_ref = &self.watches[watch];
-            if watch_ref.all {
+            if watch_ref.every_entry {
                 continue;
             }
             let core = watch_ref.core;

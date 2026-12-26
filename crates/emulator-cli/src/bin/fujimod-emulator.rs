@@ -62,7 +62,8 @@ Run flags: --seconds N (guest time), --wall-seconds N (host time), --instruction
 --patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic,\n\
 --dump ADDR:LEN[;...], --hash ADDR:LEN[;...] (XP5 and application runs; dumps go to --output DIR\n\
 or the current directory), and for XP5\n\
---manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...] (physical),\n\
+--manifest FILE, --watch-pcs ADDR[,ADDR...] (each processor's first entry of each address; with\n\
+--watch-every-entry, every entry in order), --watch-writes ADDR:LEN[,...] (physical),\n\
 --watch-reads ADDR:LEN[,...] (processor; one processor runs at a time).\n\
 --gui opens the desktop window connected to the session; it applies --patch, timed from the\n\
 window's start. A --gui run logs everything it prints to a session log (~/Library/Logs/FujiMod on\n\
@@ -164,6 +165,8 @@ struct RunFlags {
     discovery: bool,
     manifest: Option<String>,
     watch_pcs: Option<String>,
+    /// `--watch-every-entry`: record every entry of the `--watch-pcs` addresses.
+    watch_every_entry: bool,
     watch_writes: Option<String>,
     watch_reads: Option<String>,
     dump: Option<String>,
@@ -192,7 +195,7 @@ enum Command {
     FirmwareFetch(firmware_fetch::Arguments),
 }
 
-/// Flags that take a value; `--gui` and `--discovery` are switches.
+/// Flags that take a value; `--gui`, `--discovery` and `--watch-every-entry` are switches.
 const VALUED: [&str; 30] = [
     "--camera",
     "--actions",
@@ -248,15 +251,16 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             .to_str()
             .ok_or("option name is not UTF-8")?
             .to_owned();
-        if key == "--gui" || key == "--discovery" {
-            if command == "open" && key == "--discovery" {
-                return Err("--discovery applies to boot, not open".into());
+        let switch = match key.as_str() {
+            "--gui" => Some(&mut gui),
+            "--discovery" => Some(&mut run.discovery),
+            "--watch-every-entry" => Some(&mut run.watch_every_entry),
+            _ => None,
+        };
+        if let Some(flag) = switch {
+            if command == "open" && key != "--gui" {
+                return Err(format!("{key} applies to boot, not open"));
             }
-            let flag = if key == "--gui" {
-                &mut gui
-            } else {
-                &mut run.discovery
-            };
             if std::mem::replace(flag, true) {
                 return Err(format!("duplicate option: {key}"));
             }
@@ -373,6 +377,9 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     run.patch = take("--patch");
     run.manifest = take("--manifest");
     run.watch_pcs = take("--watch-pcs");
+    if run.watch_every_entry && run.watch_pcs.is_none() {
+        return Err("--watch-every-entry requires --watch-pcs".into());
+    }
     run.watch_writes = take("--watch-writes");
     run.watch_reads = take("--watch-reads");
     run.dump = take("--dump");
@@ -1222,6 +1229,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
         save_snapshot: boot_options.path(&run_options.save_snapshot),
         manifest: boot_options.path(&run_options.manifest),
         watch_pcs: run_options.watch_pcs.clone(),
+        watch_every_entry: run_options.watch_every_entry,
         watch_writes: run_options.watch_writes.clone(),
         watch_reads: run_options.watch_reads.clone(),
         pc_trace,
@@ -1958,6 +1966,50 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    /// `--watch-every-entry` is a boot switch that goes with `--watch-pcs`.
+    #[test]
+    fn watch_every_entry_is_a_boot_switch_that_needs_watch_pcs() {
+        let first = arguments(
+            parse_command(args(&[
+                "boot",
+                "--camera",
+                "a.json",
+                "--watch-pcs",
+                "0x1000",
+            ]))
+            .unwrap(),
+        );
+        assert!(!first.run.watch_every_entry);
+        let every = arguments(
+            parse_command(args(&[
+                "boot",
+                "--camera",
+                "a.json",
+                "--watch-every-entry",
+                "--watch-pcs",
+                "0x1000,0x2000",
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(every.run.watch_pcs.as_deref(), Some("0x1000,0x2000"));
+        assert!(every.run.watch_every_entry);
+        let error = |flags: &[&str]| parse_command(args(flags)).err().unwrap();
+        let alone = error(&["boot", "--camera", "a.json", "--watch-every-entry"]);
+        assert!(alone.contains("requires --watch-pcs"), "{alone}");
+        let twice = error(&[
+            "boot",
+            "--camera",
+            "a.json",
+            "--watch-pcs",
+            "0x1000",
+            "--watch-every-entry",
+            "--watch-every-entry",
+        ]);
+        assert!(twice.contains("duplicate option"), "{twice}");
+        let open = error(&["open", "--camera", "a.json", "--watch-every-entry"]);
+        assert!(open.contains("applies to boot, not open"), "{open}");
     }
 
     #[test]

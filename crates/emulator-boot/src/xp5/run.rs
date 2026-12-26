@@ -5,7 +5,7 @@ use crate::host::{parse_gpio, parse_number, parse_stub, parse_timed_poke};
 use crate::mod_loader;
 use crate::post_mortem::{parse_dumps, parse_ranges};
 use fujimod_catalog_resolution::ResolvedConfiguration;
-use fujimod_emulator::board::Board;
+use fujimod_emulator::board::{Board, WatchEntries};
 use fujimod_emulator_cpu::ExecutionPolicy;
 use fujimod_emulator_devices::graphics::scanout::Frame;
 use fujimod_emulator_session::Session;
@@ -144,6 +144,8 @@ pub struct Run {
     pub update: crate::FirmwareFile,
     pub manifest: Option<PathBuf>,
     pub watch_pcs: Option<String>,
+    /// Record every entry of the `watch_pcs` addresses instead of each processor's first.
+    pub watch_every_entry: bool,
     /// Physical ranges `ADDR:LEN[,ADDR:LEN...]` whose writes are logged to stderr.
     pub watch_writes: Option<String>,
     /// Processor address ranges `ADDR:LEN[,ADDR:LEN...]` whose loads are logged to stderr.
@@ -221,6 +223,7 @@ impl Run {
             update: update.into(),
             manifest: None,
             watch_pcs: None,
+            watch_every_entry: false,
             watch_writes: None,
             watch_reads: None,
             pc_trace: None,
@@ -328,6 +331,7 @@ pub struct RunHost {
     timed_pokes: VecDeque<(u64, u64, (u64, u32))>,
     timed_pictures: VecDeque<(u64, u64, fujimod_emulator_session::SceneChange)>,
     watch_pcs: Vec<u64>,
+    watch_entries: WatchEntries,
     watch_writes: Vec<(u64, u64)>,
     watch_reads: Vec<(u64, u64)>,
     watch_after: Option<(u64, u64)>,
@@ -354,6 +358,7 @@ impl RunHost {
             update,
             manifest,
             watch_pcs,
+            watch_every_entry,
             watch_writes,
             watch_reads,
             pc_trace,
@@ -406,6 +411,11 @@ impl RunHost {
             .collect::<Result<Vec<_>, _>>()?;
         watch_pcs.sort_unstable();
         watch_pcs.dedup();
+        let watch_entries = if watch_every_entry {
+            WatchEntries::Every
+        } else {
+            WatchEntries::First
+        };
         let watch_writes = parse_ranges(
             "--watch-writes",
             &watch_writes.unwrap_or_default().replace(',', ";"),
@@ -542,7 +552,7 @@ impl RunHost {
             .install_discovery_callee_stubs(&callee_stubs)?;
         session.board.set_execution_policy(policy)?;
         if watch_after_ms.is_none() {
-            session.board.watch_pcs(&watch_pcs)?;
+            session.board.watch_pcs(&watch_pcs, watch_entries)?;
             session.board.watch_writes(&watch_writes)?;
             session.board.watch_reads(&watch_reads)?;
         }
@@ -724,6 +734,7 @@ impl RunHost {
             timed_pokes,
             timed_pictures,
             watch_pcs,
+            watch_entries,
             watch_writes,
             watch_reads,
             watch_after,
@@ -768,6 +779,7 @@ impl RunHost {
             timed_pokes,
             timed_pictures,
             watch_pcs,
+            watch_entries,
             watch_writes,
             watch_reads,
             watch_after,
@@ -823,7 +835,7 @@ impl RunHost {
             && at <= now
         {
             *watch_after = None;
-            session.board.watch_pcs(watch_pcs)?;
+            session.board.watch_pcs(watch_pcs, *watch_entries)?;
             session.board.watch_writes(watch_writes)?;
             session.board.watch_reads(watch_reads)?;
             eprintln!("FUJIMOD XP5 watch-pcs armed at {after_ms} ms (tick {now})");
