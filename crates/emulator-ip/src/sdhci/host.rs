@@ -510,8 +510,8 @@ impl SdHost {
         }) else {
             return Ok(());
         };
-        if r.transfer != Transfer::Dma && cursor != 0 {
-            return Err("partial PIO data CRC faults are not modeled".into());
+        if r.transfer == Transfer::PioRead && cursor != 0 {
+            return Err("partial PIO read data CRC faults are not modeled".into());
         }
         r.fault = Some(cursor);
         let fault = &mut self.faults[index];
@@ -1182,6 +1182,11 @@ impl SdHost {
                 return self.signal(cx);
             }
             if r.phase == Phase::Sector && r.transfer == Transfer::PioWrite {
+                // The card returns a block's CRC status after it has received
+                // the block, and does not program a block it rejects.
+                if r.fault == Some(r.cursor) {
+                    return self.data_error(cx, r);
+                }
                 if let Payload::Write(first) = r.payload {
                     self.card.write_bytes(
                         first as u64 * 512 + r.cursor as u64,
@@ -1192,7 +1197,7 @@ impl SdHost {
             }
             let block = pio_block(&r);
             self.regs.set(6, ((r.quantity - r.cursor) / block) as u16);
-            if r.fault == Some(r.cursor) {
+            if r.transfer == Transfer::PioRead && r.fault == Some(r.cursor) {
                 return self.data_error(cx, r);
             }
             if r.cursor == r.quantity {
@@ -2864,8 +2869,15 @@ mod tests {
         assert_eq!(restored.regs.get(0x32), 0x20);
         assert_eq!(restored.fault_history().len(), 1);
     }
+    /// Fill the ready PIO buffer and let the block reach the card.
+    fn send_block(m: &mut SdHost, h: &mut Ram, value: u8) {
+        for _ in 0..128 {
+            write(m, h, 0x20, 4, u32::from_le_bytes([value; 4]) as u64);
+        }
+        due(m, h);
+    }
     #[test]
-    fn write_crc_faults_apply_to_sdma_prefixes_and_pio_command_start() {
+    fn write_crc_faults_apply_to_sdma_prefixes_and_sent_pio_blocks() {
         let mut m = host(Protocol::Application);
         let mut h = Ram::new(0x10000);
         setup(&mut m, &mut h);
@@ -2897,21 +2909,45 @@ mod tests {
         write(&mut m, &mut h, 6, 2, 1);
         command(&mut m, &mut h, 0x193a0026, 6);
         due(&mut m, &mut h);
+        // The host sends the whole block before the card rejects it.
+        assert_eq!(read(&mut m, &mut h, 0x30, 2), 0x11);
+        assert_eq!(read(&mut m, &mut h, 0x32, 2), 0);
+        send_block(&mut m, &mut h, 0x55);
         assert!(!m.busy());
-        assert_eq!(read(&mut m, &mut h, 0x30, 2), 0x8000);
+        assert_eq!(read(&mut m, &mut h, 0x30, 2) & 0x8002, 0x8000);
         assert_eq!(read(&mut m, &mut h, 0x32, 2), 0x20);
+        assert_eq!(m.card.sector(6).unwrap(), [0; 512]);
         assert_eq!(m.fault_history()[1].transferred, 0);
         assert!(m.data_faults().is_empty());
-        // A PIO failure after a committed prefix is not modeled.
+        // The blocks before the rejected one stay written; the retry succeeds.
+        m.inject_data_fault(fault(DataDirection::Write, Some(7), 1))
+            .unwrap();
+        for rejected in [true, false] {
+            write(&mut m, &mut h, 0x32, 2, 0xffff);
+            write(&mut m, &mut h, 0x30, 2, 0xffff);
+            write(&mut m, &mut h, 6, 2, 2);
+            command(&mut m, &mut h, 0x193a0026, 6);
+            due(&mut m, &mut h);
+            send_block(&mut m, &mut h, 0x33);
+            assert_eq!(m.card.sector(6).unwrap(), [0x33; 512]);
+            assert_eq!(read(&mut m, &mut h, 0x32, 2), 0);
+            send_block(&mut m, &mut h, 0x44);
+            assert!(!m.busy());
+            let (error, stored) = if rejected { (0x20, 0) } else { (0, 0x44) };
+            assert_eq!(read(&mut m, &mut h, 0x32, 2), error);
+            assert_eq!(m.card.sector(7).unwrap(), [stored; 512]);
+        }
+        assert_eq!(m.fault_history()[2].transferred, 512);
+        // A PIO read failure after a delivered prefix is not modeled.
         write(&mut m, &mut h, 0x32, 2, 0xffff);
         write(&mut m, &mut h, 0x30, 2, 0xffff);
-        m.inject_data_fault(fault(DataDirection::Write, Some(7), 1))
+        m.inject_data_fault(fault(DataDirection::Read, Some(7), 1))
             .unwrap();
         write(&mut m, &mut h, 6, 2, 2);
         write(&mut m, &mut h, 8, 2, 6);
         write(&mut m, &mut h, 10, 2, 0);
         let mut cx = h.cx();
-        m.write(&mut cx, BASE + 12, 4, 0x193a0026);
+        m.write(&mut cx, BASE + 12, 4, 0x123a0036);
         assert!(cx.refusal().is_some());
     }
     #[test]
