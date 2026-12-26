@@ -1084,7 +1084,7 @@ impl Devices {
             wiring.irq,
             wiring.run_ticks,
             fujimod_emulator_ip::jpeg::Registers::Declared(crate::jpeg::contract(
-                wiring.memory_type,
+                wiring.destination_high,
             )),
         )?;
         let windows = model.windows();

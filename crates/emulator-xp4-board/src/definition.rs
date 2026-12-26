@@ -570,7 +570,7 @@ pub struct JpegEncoder {
     pub base: u64,
     pub irq: u32,
     pub run_ticks: u64,
-    pub memory_type: u64,
+    pub destination_high: u64,
 }
 
 /// The XP4 JPEG decoder: register page base, completion interrupt line and

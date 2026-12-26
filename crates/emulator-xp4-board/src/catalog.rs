@@ -1157,7 +1157,7 @@ impl Catalog {
             .into_iter()
             .find(|b| !b.id().contains("decoder"))
             .ok_or("XP4 requires a declared JPEG encoder block")?;
-        let memory_type = self.block(
+        let destination_high = self.block(
             jpeg.field("memory_type_block_id")?
                 .as_str()
                 .unwrap_or_default(),
@@ -1165,7 +1165,7 @@ impl Catalog {
         out.insert(
             "jpeg_encoder".into(),
             json!({"base": jpeg.base(), "irq": jpeg.interrupt(None),
-            "run_ticks": jpeg.number("run_ticks")?, "memory_type": memory_type.base()}),
+            "run_ticks": jpeg.number("run_ticks")?, "destination_high": destination_high.base()}),
         );
         // Playback decodes card JPEGs on the decoder beside the encoder.
         if let Some(decoder) = self

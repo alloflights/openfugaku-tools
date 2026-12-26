@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 const CBAR: u32 = 0x2000_0000;
 const ENCODER: u32 = 0x3000_0000;
-const MEMORY_TYPE: u32 = 0x3000_1000;
+const DESTINATION_HIGH: u32 = 0x3000_1000;
 const BUS_LIMIT: u64 = 0x4000_0000;
 const CODE: usize = 0x1000;
 const RESULT: usize = 0x2000;
@@ -23,7 +23,7 @@ fn input(bus_limit: Option<u64>) -> Value {
     let mut value = json!({"ram_size": 0x10000, "cores": 1, "discovery": false, "cbar": CBAR,
         "initial_registers": [[["Pc", CODE]]],
         "jpeg_encoder": {"base": ENCODER, "irq": 135, "run_ticks": 8,
-            "memory_type": MEMORY_TYPE}});
+            "destination_high": DESTINATION_HIGH}});
     if let Some(limit) = bus_limit {
         value["bus_dram_limit"] = limit.into();
     }
@@ -125,7 +125,7 @@ fn encoder_run(definition: Value) {
     // The encoder's windows inside the range are its registers for the
     // processor, which just ran it through them; the bus masters reach DRAM
     // under them.
-    for address in [ENCODER, ENCODER + 0xffc, MEMORY_TYPE] {
+    for address in [ENCODER, ENCODER + 0xffc, DESTINATION_HIGH] {
         board.write(address as usize, &[0xa5; 4]).unwrap();
         let mut word = [0; 4];
         board.read(address as usize, &mut word).unwrap();
@@ -193,7 +193,7 @@ fn cortex_a7_supersection_accesses_40_bit_dram_above_4gib_alongside_bus_dram() {
         "cbar": CBAR,
         "initial_registers": [[["Pc", CODE]]],
         "jpeg_encoder": {"base": ENCODER, "irq": 135, "run_ticks": 8,
-            "memory_type": MEMORY_TYPE}
+            "destination_high": DESTINATION_HIGH}
     });
     for definition in backends(base.take()) {
         let board = session(definition).unwrap();
