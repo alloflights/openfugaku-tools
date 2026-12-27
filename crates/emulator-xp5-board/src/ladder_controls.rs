@@ -999,6 +999,27 @@ direction. Both pads idle low.",
         "Scanner codes 0x82/0x83 (UI 0x46/0x47) read GPIO 5.8 and 13.5; cfg3805 bit 2 sets the \
 direction. Both pads idle low.",
     ));
+    // Command-dial presses: scanner ids 0x81 (callback 0x14dc8ac) and 0x7a (callback
+    // 0x14dc8e4) read GPIO 0.13 and 0.14 through 0x146c808 and report pressed on a low level.
+    options.gpio_keys = vec![
+        ladders::GpioKey {
+            key: Key::RearPush,
+            pin: Pin { port: 0, pin: 13 },
+            active_high: false,
+            basis: "X100VI 1.31 scanner id 0x81 (callback 0x14dc8ac) reads GPIO 0.13 low; \
+pressing it in playback zooms into the picture (FOCUS CHECK / CMD_PUSH)."
+                .into(),
+        },
+        ladders::GpioKey {
+            key: Key::FrontPush,
+            pin: Pin { port: 0, pin: 14 },
+            active_high: false,
+            basis: "X100VI 1.31 scanner id 0x7a (callback 0x14dc8e4) reads GPIO 0.14 low; \
+pressing it switches the front command dial function and holding opens COMMAND DIAL SETTING \
+(CMD2_PUSH)."
+                .into(),
+        },
+    ];
     // Aperture ring (ADC 3) and exposure compensation dial (ADC 7): scanner rows 71..90 and
     // 12..31, thresholds from the configuration halfwords the rows name (1.31 default page).
     let mut dial = |name: &str, aliases: &[&str], channel: u8, entries: &[(&str, u16, u16)]| {
@@ -1495,7 +1516,18 @@ fn extension_ids(
             ],
         ),
         "x100vi" => (
-            &[],
+            &[
+                (
+                    Key::RearPush,
+                    "rear_command_dial.press",
+                    "Rear command dial press",
+                ),
+                (
+                    Key::FrontPush,
+                    "front_command_dial.press",
+                    "Front command dial press",
+                ),
+            ],
             &[
                 ("aperture", "aperture_ring"),
                 ("ev", "exposure_compensation_dial"),
@@ -1675,12 +1707,24 @@ pub fn panel_names(resolved: &ResolvedConfiguration) -> Result<crate::panel::Nam
         Some(names) => proximity_target(resolved)?.map(|target| (names, target)),
         None => None,
     };
+    let touch_screen = match controls.controls.iter().find(|(_, control)| {
+        matches!(
+            control.behavior,
+            Some(fujimod_catalog_controls::ControlBehavior::Touch)
+        )
+    }) {
+        Some((id, control)) => {
+            touch_panel_target(resolved)?.map(|target| ((id.clone(), control.name.clone()), target))
+        }
+        None => None,
+    };
     let lens_aperture_ring = lens_ring(&controls, &positions);
     Ok(crate::panel::Names {
         keys,
         positions,
         shutter,
         eye_sensor,
+        touch_screen,
         lens_aperture_ring,
         rear_dial: dial("rear_command_dial")?,
         front_dial: dial("front_command_dial")?,
@@ -1758,6 +1802,39 @@ fn proximity_target(resolved: &ResolvedConfiguration) -> Result<Option<(String, 
         .address
         .ok_or_else(|| format!("proximity sensor wire from {} has no address", bus.id))?;
     Ok(Some((format!("{:#x}", bus.base), address)))
+}
+
+/// The control bus (named by its block base) that carries the body's touch panel
+/// controller, and the panel's width and height, if one is wired.
+fn touch_panel_target(
+    resolved: &ResolvedConfiguration,
+) -> Result<Option<(String, u16, u16)>, String> {
+    use fujimod_catalog::{assembly::PeripheralPart, reference::PartModel};
+    let selection = &resolved.reference;
+    let mut targets = selection.body.wiring.iter().filter_map(|wire| {
+        selection.parts.iter().find_map(|part| match part.model {
+            PartModel::Peripheral {
+                interface: PeripheralPart::HidTouchPanel { width, height, .. },
+            } if part.id == wire.target_id => Some((wire, width, height)),
+            _ => None,
+        })
+    });
+    let Some((wire, width, height)) = targets.next() else {
+        return Ok(None);
+    };
+    if targets.next().is_some() {
+        return Err(format!(
+            "body {} wires more than one touch panel",
+            selection.body.id
+        ));
+    }
+    let bus = selection
+        .soc
+        .blocks
+        .iter()
+        .find(|block| block.id == wire.source_id)
+        .ok_or_else(|| format!("touch panel bus {} is not a block", wire.source_id))?;
+    Ok(Some((format!("{:#x}", bus.base), width, height)))
 }
 
 /// The run's sample on one channel of its single ADC block input.
@@ -1864,6 +1941,16 @@ mod tests {
             Some(ladders::CommandDial::Quadrature(_))
         ));
         assert!(options.front_dial.is_some());
+        let gpio_pin = |key: Key| {
+            options
+                .gpio_keys
+                .iter()
+                .find(|entry| entry.key == key)
+                .map(|entry| (entry.pin, entry.active_high))
+                .unwrap()
+        };
+        assert_eq!(gpio_pin(Key::RearPush), (Pin { port: 0, pin: 13 }, false));
+        assert_eq!(gpio_pin(Key::FrontPush), (Pin { port: 0, pin: 14 }, false));
         let dial = |name: &str| options.dials.iter().find(|dial| dial.name == name).unwrap();
         let (ring, ev) = (dial("aperture"), dial("ev"));
         assert_eq!((ring.channel, ring.positions.len()), (3, 20));

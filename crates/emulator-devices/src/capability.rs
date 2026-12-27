@@ -121,6 +121,11 @@ pub trait LensApertureRing {
     fn aperture_ring(&self) -> Result<u16, String>;
     /// Move the ring without moving the iris motor.
     fn set_aperture_ring(&mut self, f_tenths: u16) -> Result<(), String>;
+    /// The ring's manual stops in F-number tenths (excluding A = 0), or `None`
+    /// if the device does not restrict stops.
+    fn aperture_ring_stops(&self) -> Option<Vec<u16>> {
+        None
+    }
 }
 impl Capability for dyn LensApertureRing {
     fn of(device: &dyn Device) -> Option<&Self> {
@@ -253,6 +258,11 @@ impl Capability for dyn UsbPort {
 pub trait NandStore {
     fn medium(&self) -> &Nand;
     fn retain(&mut self, medium: Nand) -> Result<(), String>;
+    /// Make the next `count` program commands that touch rows
+    /// `first_row..first_row + rows` end with the controller's program
+    /// failure, for testing how a program reacts to failed writes. A count
+    /// of zero clears it. A controller without this fault refuses.
+    fn fail_programs(&mut self, first_row: u32, rows: u32, count: u32) -> Result<(), String>;
 }
 impl Capability for dyn NandStore {
     fn of(device: &dyn Device) -> Option<&Self> {

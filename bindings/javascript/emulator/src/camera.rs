@@ -3,6 +3,7 @@
 use super::session::{Firmware, Session, decode};
 use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator::board::{
+    WatchEntries,
     bus::{Bus, Mode},
     factory,
 };
@@ -560,7 +561,7 @@ impl Session {
         mut core: fujimod_emulator_session::Session,
         a: Attachments,
     ) -> Result<Self, String> {
-        core.board.watch_pcs(&a.watch_pcs)?;
+        core.board.watch_pcs(&a.watch_pcs, WatchEntries::First)?;
         for p in a.gpio {
             core.gpio(&p.node, p.port, p.pin, p.high)?;
         }

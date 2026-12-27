@@ -633,6 +633,49 @@ mod tests {
     }
 
     #[test]
+    fn the_x_t20_document_requires_its_stored_wake_configuration() {
+        // A camera restarted to REC with both bytes stored as 1 and switched off
+        // again with both at 0, so the request must refuse without them.
+        let restart: FirmwareRestart = serde_json::from_str(include_str!(
+            "../../../catalog/firmware/xt20/2.11/restart.generated.json"
+        ))
+        .unwrap();
+        restart.validate().unwrap();
+        let power_off = restart.mechanism.power_off.as_ref().unwrap();
+        let wake = power_off.wake_configuration.as_ref().unwrap();
+        assert_eq!(
+            (wake.pointer, wake.keys.as_slice(), wake.value),
+            (0x00ff_b164, [0x3b5, 0x3b6].as_slice(), 1)
+        );
+        // The query's own output words hold the request and the deadline.
+        assert_eq!(staging(&restart).unwrap(), (0x01d4_fc8c, 8));
+        let expected: Vec<u8> = [0x86, WAKE_DEADLINE]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(parameters(&restart).unwrap(), expected);
+
+        let mut flagged = restart.clone();
+        flagged.mechanism.power_off.as_mut().unwrap().boot_flag = Some(FLAG);
+        assert!(
+            flagged.validate().is_err(),
+            "a configured wake sets no flag"
+        );
+        let mut keyless = restart.clone();
+        let wake = &mut keyless
+            .mechanism
+            .power_off
+            .as_mut()
+            .unwrap()
+            .wake_configuration;
+        wake.as_mut().unwrap().keys.clear();
+        assert!(
+            keyless.validate().is_err(),
+            "a configured wake names its keys"
+        );
+    }
+
+    #[test]
     fn stub_loads_its_parameters_and_branches_to_the_sender() {
         let stub = console_stub(0x20ffc0, 0x02f3eef8, &[0x87, 0, 0, 0, 1, 0, 0, 0]).unwrap();
         let words: Vec<u32> = stub[..16]
@@ -726,6 +769,33 @@ mod tests {
         assert_eq!(restart.mechanism.runtime_qualified, Some(true));
         // The record goes whole into the FF80 data-window state with the stock token.
         assert_eq!(staging(&restart).unwrap(), (0x0322_f724, 12));
+        let expected: Vec<u8> = [0x86, WAKE_DEADLINE, 0x0102_0001]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(parameters(&restart).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_x100v_document_publishes_a_configured_alarm_wake() {
+        let restart: FirmwareRestart = serde_json::from_str(include_str!(
+            "../../../catalog/firmware/x100v/3.01/restart.generated.json"
+        ))
+        .unwrap();
+        restart.validate().unwrap();
+        let power_off = restart.mechanism.power_off.as_ref().unwrap();
+        assert!(power_off.boot_flag.is_none());
+        let wake = power_off.wake_configuration.as_ref().unwrap();
+        assert_eq!(
+            (wake.keys.as_slice(), wake.value),
+            ([0x3b5, 0x3b6].as_slice(), 1)
+        );
+        // Unlike the X-E4 and X-S10, the enable is bit 15 of register 38.
+        assert_eq!(
+            (power_off.alarm.enable, power_off.alarm.enable_value),
+            (38, 0x8000)
+        );
+        assert_eq!(staging(&restart).unwrap(), (0x02ef_9bd8, 12));
         let expected: Vec<u8> = [0x86, WAKE_DEADLINE, 0x0102_0001]
             .into_iter()
             .flat_map(u32::to_le_bytes)

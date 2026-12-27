@@ -25,6 +25,10 @@ pub struct BootState {
     /// companion firmware reaches DRAM the SoC windows do not cover.
     #[serde(default)]
     pub companion_window: Vec<CompanionWindow>,
+    /// Memory only the imaging blocks reach, for a firmware that gives them buffers where the
+    /// other bus masters see the flash copy, the companion SRAM or nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imaging_ram: Option<ImagingRam>,
     /// The run's device windows, built from the catalog (`with_catalog_windows`); a
     /// manifest declares none.
     #[serde(default)]
@@ -77,6 +81,13 @@ pub struct CompanionWindow {
     pub address: u64,
     /// Physical address it reaches.
     pub physical: u64,
+    pub size: u64,
+}
+/// The bus addresses at which the imaging blocks reach memory of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagingRam {
+    pub base: u64,
     pub size: u64,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -265,52 +276,114 @@ pub(crate) fn preload_length(preload: &Preload) -> Result<u64, String> {
 mod tests {
     use super::BootState;
 
-    fn xh2s_windows() -> Vec<fujimod_emulator_devices::graph::DeviceWindow> {
-        BootState::for_firmware("xh2s-730", None)
+    fn windows(firmware: &str) -> Vec<fujimod_emulator_devices::graph::DeviceWindow> {
+        BootState::for_firmware(firmware, None)
             .unwrap()
             .with_catalog_windows(
-                &fujimod_catalog_resolution::ResolvedConfiguration::bundled("xh2s-730").unwrap(),
+                &fujimod_catalog_resolution::ResolvedConfiguration::bundled(firmware).unwrap(),
             )
             .unwrap()
             .device
     }
 
     #[test]
-    fn xh2s_viewfinder_writes_use_spi_mode_zero() {
-        let windows = xh2s_windows();
-        let spi = windows
-            .iter()
-            .find(|device| device.base == 0xff91_5000)
+    fn only_the_xh2s_declares_imaging_ram_and_it_holds_both_still_buffers() {
+        for bundled in super::BUNDLED {
+            let state = BootState::for_firmware(bundled.firmware, None).unwrap();
+            assert_eq!(
+                state.imaging_ram.is_some(),
+                bundled.firmware == "xh2s-730",
+                "{}",
+                bundled.firmware
+            );
+            // The serialized manifest is part of a run's identity: a body without the
+            // declaration keeps the one it had.
+            assert_eq!(
+                serde_json::to_value(&state)
+                    .unwrap()
+                    .get("imaging_ram")
+                    .is_some(),
+                state.imaging_ram.is_some()
+            );
+        }
+        let ram = BootState::for_firmware("xh2s-730", None)
+            .unwrap()
+            .imaging_ram
             .unwrap();
-        let endpoints = spi.options["endpoints"].as_array().unwrap();
-        let evf = endpoints
-            .iter()
-            .find(|endpoint| {
-                endpoint["select"]["port"].as_integer() == Some(12)
-                    && endpoint["select"]["pin"].as_integer() == Some(10)
-            })
-            .unwrap();
-        assert_eq!(evf["part"]["bits"].as_integer(), Some(8));
-        assert_eq!(evf["part"]["mode"].as_integer(), Some(0));
+        // Address and size of the records at 0x371a5d8 and 0x371a608.
+        for (address, size) in [(0xf777_c000u64, 0x343_5000u64), (0xfbbb_e000, 0x343_5000)] {
+            assert!(ram.base <= address && address + size <= ram.base + ram.size);
+        }
     }
 
     #[test]
-    fn xh2s_proximity_sensor_raises_its_body_interrupt() {
-        let windows = xh2s_windows();
-        let bus = windows
-            .iter()
-            .find(|device| device.base == 0xff92_5000)
-            .unwrap();
-        let targets = bus.options["targets"].as_array().unwrap();
-        let part = |address| {
-            &targets
+    fn viewfinder_writes_use_spi_mode_zero() {
+        for firmware in ["xh2s-730", "xs20-330", "xt5-432"] {
+            let windows = windows(firmware);
+            let spi = windows
                 .iter()
-                .find(|target| target["address"].as_integer() == Some(address))
-                .unwrap()["part"]
+                .find(|device| device.base == 0xff91_5000)
+                .unwrap();
+            let endpoints = spi.options["endpoints"].as_array().unwrap();
+            let evf = endpoints
+                .iter()
+                .find(|endpoint| {
+                    endpoint["select"]["port"].as_integer() == Some(12)
+                        && endpoint["select"]["pin"].as_integer() == Some(10)
+                })
+                .unwrap();
+            assert_eq!(evf["part"]["bits"].as_integer(), Some(8), "{firmware}");
+            assert_eq!(evf["part"]["mode"].as_integer(), Some(0), "{firmware}");
+        }
+    }
+
+    #[test]
+    fn proximity_sensor_raises_its_body_interrupt() {
+        for firmware in ["xh2s-730", "xs20-330", "xt5-432"] {
+            let windows = windows(firmware);
+            let bus = windows
+                .iter()
+                .find(|device| device.base == 0xff92_5000)
+                .unwrap();
+            let targets = bus.options["targets"].as_array().unwrap();
+            let part = |address| {
+                targets
+                    .iter()
+                    .find(|target| target["address"].as_integer() == Some(address))
+                    .map(|target| &target["part"])
+            };
+            let sensor = part(0x39).unwrap();
+            assert_eq!(sensor["kind"].as_str(), Some("tmd2772-proximity"));
+            assert_eq!(sensor["interrupt"].as_integer(), Some(122), "{firmware}");
+            // Another target on the same bus gets no interrupt from it.
+            assert!(part(0x36).is_none_or(|other| other.get("interrupt").is_none()));
+        }
+    }
+
+    #[test]
+    fn xs20_touch_panel_is_wired_to_i2c2_with_its_body_interrupt() {
+        let state = BootState::for_firmware("xs20-330", None)
+            .unwrap()
+            .with_catalog_windows(
+                &fujimod_catalog_resolution::ResolvedConfiguration::bundled("xs20-330").unwrap(),
+            )
+            .unwrap();
+        let bus = state
+            .device
+            .iter()
+            .find(|device| device.base == 0xff92_6000)
+            .expect("X-S20 I2C port 2");
+        let [target] = bus.options["targets"].as_array().unwrap().as_slice() else {
+            panic!("one target");
         };
-        assert_eq!(part(0x39)["kind"].as_str(), Some("tmd2772-proximity"));
-        assert_eq!(part(0x39)["interrupt"].as_integer(), Some(122));
-        assert!(part(0x36).get("interrupt").is_none());
+        assert_eq!(target["address"].as_integer(), Some(0x24));
+        let part = &target["part"];
+        assert_eq!(part["kind"].as_str(), Some("hid-touch-panel"));
+        assert_eq!(part["interrupt"].as_integer(), Some(102));
+        assert_eq!(part["width"].as_integer(), Some(960));
+        assert_eq!(part["height"].as_integer(), Some(640));
+        assert_eq!(part["rotated"].as_bool(), Some(true));
+        fujimod_emulator_xp5_board::board::i2c::build(bus.base, bus.size, &bus.options).unwrap();
     }
 
     #[test]
@@ -420,7 +493,7 @@ mod tests {
             ("x100vi-131", 0xc000_0000),
             ("xe5-112", 0xc000_0000),
             ("xh2-530", 0xf000_0000),
-            ("xh2s-730", 0x8000_0000),
+            ("xh2s-730", 0xf000_0000),
             ("xm5-130", 0xc000_0000),
             ("xt5-431", 0xc000_0000),
         ] {
@@ -475,12 +548,12 @@ mod tests {
                 .unwrap();
             let controller = &host.options["controller"];
             assert_eq!(controller["address_high"].as_integer(), Some(address_high));
+            // The first two apertures are adjacent, so they form one span from 0.
+            assert_eq!(controller["ram_bytes"].as_integer(), Some(0xf000_0000));
             let banks = controller["ram_banks"].as_array().unwrap();
-            for (bank_base, bank_size) in [
-                (0x8000_4000, 0x6fff_c000),
-                (0x1_0000_0000, 0x8000_0000),
-                (0x1_8000_4000, 0x7fff_c000),
-            ] {
+            for (bank_base, bank_size) in
+                [(0x1_0000_0000, 0x8000_0000), (0x1_8000_4000, 0x7fff_c000)]
+            {
                 assert!(
                     banks.iter().any(|bank| {
                         let bank = bank.as_array().unwrap();
@@ -494,15 +567,22 @@ mod tests {
     }
 
     #[test]
-    fn the_x100vi_sd_host_reads_its_card_detect_pad() {
+    fn sd_hosts_read_their_card_detect_pads() {
         // The stock card-detect query reads the pad (+0x14) only while the port's +8 bit
         // is set, otherwise its +0 latch: the body declares the pad, its active-low
-        // level and the +8 bit at reset, so no card reads as no card.
-        let cases: [(&str, &[(u64, Option<(i64, i64)>)], &[(i64, i64)]); 1] = [(
-            "x100vi-131",
-            &[(0xff9b_0000, Some((11, 12))), (0xff9b_4000, None)],
-            &[(11, 12)],
-        )];
+        // level and the +8 bit at reset, so no card reads as no card. On the X-T5 the
+        // query is 0x13a7278 and the +8 words are those of the reset stage's pin table (0xf628).
+        type Hosts = &'static [(u64, Option<(i64, i64)>)];
+        const XT5: Hosts = &[(0xff9b_0000, Some((11, 12))), (0xff9b_4000, Some((9, 3)))];
+        let cases: [(&str, Hosts, &[(i64, i64)]); 3] = [
+            (
+                "x100vi-131",
+                &[(0xff9b_0000, Some((11, 12))), (0xff9b_4000, None)],
+                &[(11, 12)],
+            ),
+            ("xt5-431", XT5, &[(11, 12), (9, 3)]),
+            ("xt5-432", XT5, &[(11, 12), (9, 3)]),
+        ];
         for (firmware, hosts, enabled) in cases {
             let state = BootState::for_firmware(firmware, None)
                 .unwrap()
@@ -560,6 +640,21 @@ mod tests {
                 .device
                 .iter()
                 .all(|device| !(device.base..device.base + device.size).contains(&0x1_0000_1000))
+        );
+    }
+
+    #[test]
+    fn xh2s_subject_detection_buffer_is_ram() {
+        // The work buffer 0x80001000+0x13ff000 starts inside the bus-drain port's first granule:
+        // it is DRAM, and no device serves any of it or the port below it.
+        let state = xh2s_catalog_state();
+        let (base, end) = (0x8000_0000u64, 0x8140_0000u64);
+        assert!(state.memory().unwrap().in_dram(base, end - base));
+        assert!(
+            state
+                .device
+                .iter()
+                .all(|device| device.base + device.size <= base || end <= device.base)
         );
     }
 

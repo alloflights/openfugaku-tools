@@ -65,11 +65,17 @@ before approving.
 
 ## Compiler cache
 
-Each build runs sccache with a 1 GiB local disk cache. Linux x64 builds restore
-one archive keyed on `Cargo.lock` and `mise.toml`. An older archive can seed a
-new key because sccache checks each compilation's inputs locally. Only the
-Rust test build on `main` saves a missing archive. Other platforms start with
-an empty disk cache. A cold build can finish without the compiler cache.
+Mise wraps Cargo with mbx. Run `mise exec -- cargo build --locked` in an
+unactivated shell. Cargo keeps its workspace target directory. Set
+`MBX_DISABLE=1` to bypass mbx for a command.
+
+GitHub-hosted jobs keep compiler results until the runner is discarded.
+Evicting an action before export would leave an incomplete bundle.
+GitHub-hosted Linux x64 builds import
+compiled objects keyed on `Cargo.lock` and `mise.toml`. An older bundle can
+seed a new key because mbx checks each compilation's inputs locally. Only the
+Rust test build on `main` exports a missing bundle. Self-hosted runners use
+their local store directly and can point `MBX_CACHE_DIR` at persistent storage.
 
 This keeps per-compilation requests off GitHub's cache service. Downloaded
 crates, mise tools, and uv and pnpm packages have separate caches. GitHub
@@ -104,6 +110,10 @@ The public release assets remain addressable by their commit.
 Emulator integration tests read firmware from a library named by
 `FUJIMOD_FIRMWARE_LIBRARY` and return early without one. CI runs them with a
 library holding X70 1.10 and X100T 1.11.
+
+A test that returns early prints `skipped: REASON` and counts as passed. Each
+Rust test shard lists those tests and their reasons in its job summary
+(`scripts/ci/skipped-tests.ts`, from the nextest JUnit report).
 
 - `configurations/firmware-downloads.json` maps each firmware id to a public
   download link for its update file. The web app and the fetch command both

@@ -385,9 +385,11 @@ fn passive_pc_witnesses_do_not_change_cpu_phase_devices_or_time() {
     let (mut plain, _) = board(true);
     plain.run_for_instructions(331, 50).unwrap();
     let (mut watched, _) = board(true);
-    watched.watch_pcs(&[0x1000, 0x100c, 0x2000]).unwrap();
-    assert!(watched.watch_pcs(&[0x1000]).is_err());
-    watched.watch_pcs(&[0x3000]).unwrap();
+    watched
+        .watch_pcs(&[0x1000, 0x100c, 0x2000], WatchEntries::First)
+        .unwrap();
+    assert!(watched.watch_pcs(&[0x1000], WatchEntries::First).is_err());
+    watched.watch_pcs(&[0x3000], WatchEntries::First).unwrap();
     watched.run_for_instructions(331, 50).unwrap();
     assert_eq!(plain.state(), watched.state());
     let witnesses = watched.pc_entries();
@@ -420,6 +422,54 @@ fn passive_pc_witnesses_do_not_change_cpu_phase_devices_or_time() {
         {
             assert_eq!(bytes.len(), 32);
         }
+    }
+}
+
+#[test]
+fn a_pc_watch_records_first_entries_or_every_entry_and_stays_passive() {
+    // Core 0 enters 0x1004 once per count of `mov r0,#0x43; subs r0,r0,#1; bne`.
+    let installed = |board: &Board| {
+        board
+            .watch_hooks
+            .iter()
+            .filter(|hook| hook.watched().is_some())
+            .count()
+    };
+    for counted in [true, false] {
+        let (mut plain, _) = board(counted);
+        plain.run_for_instructions(331, 50).unwrap();
+
+        let (mut first, _) = board(counted);
+        first.watch_pcs(&[0x1004], WatchEntries::First).unwrap();
+        let hooks = installed(&first);
+        first.run_for_instructions(331, 50).unwrap();
+        assert_eq!(plain.state(), first.state());
+        assert_eq!(first.pc_entries().len(), 1);
+        // Core 0 recorded its only address, so its hook is gone.
+        assert_eq!(installed(&first), hooks - 1);
+
+        let (mut every, _) = board(counted);
+        every.watch_pcs(&[0x1004], WatchEntries::Every).unwrap();
+        every.run_for_instructions(331, 50).unwrap();
+        assert_eq!(plain.state(), every.state());
+        let entries = every.pc_entries();
+        assert_eq!(entries.len(), 0x43);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["core"] == 0 && entry["pc"] == 0x1004)
+        );
+        // In the order entered, one turn of the two-instruction loop apart.
+        let count = |entry: &Value| entry["instructions"][0].as_u64().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| count(entry) - count(&entries[0]))
+                .collect::<Vec<_>>(),
+            (0..0x43).map(|turn| 2 * turn).collect::<Vec<u64>>()
+        );
+        assert_eq!(first.pc_entries(), entries[..1]);
+        assert_eq!(installed(&every), hooks);
     }
 }
 
@@ -754,6 +804,6 @@ fn pc_witnesses_accept_the_total_bound_and_refuse_one_more() {
     let addresses: Vec<u64> = (0..super::observe::MAX_WATCHED_PCS as u64)
         .map(|i| 0x10_0000 + i * 4)
         .collect();
-    board.watch_pcs(&addresses).unwrap();
-    assert!(board.watch_pcs(&[0x8_0000]).is_err());
+    board.watch_pcs(&addresses, WatchEntries::First).unwrap();
+    assert!(board.watch_pcs(&[0x8_0000], WatchEntries::First).is_err());
 }

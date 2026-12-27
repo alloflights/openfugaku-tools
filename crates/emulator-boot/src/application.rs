@@ -55,15 +55,26 @@ pub struct CatalogControls {
 
 impl CatalogControls {
     pub fn connect(&self, session: &mut Session) -> Result<(), String> {
-        let provisional = session.controls.take();
-        let driver = session.contact_driver.take();
-        match fujimod_emulator_controls::connect(session, &self.selection, self.ticks_per_second) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                session.controls = provisional;
-                session.contact_driver = driver;
-                Err(error)
-            }
+        connect_live(session, &self.selection, self.ticks_per_second).map(|_| ())
+    }
+}
+
+/// Replace the session's panel with the body's calibrated panel, compiled
+/// from the firmware's loaded configuration. A failure restores the panel
+/// that was installed before.
+pub fn connect_live(
+    session: &mut Session,
+    selection: &fujimod_catalog::reference::ResolvedSelection,
+    ticks_per_second: u64,
+) -> Result<Vec<fujimod_emulator_controls::Problem>, String> {
+    let provisional = session.controls.take();
+    let driver = session.contact_driver.take();
+    match fujimod_emulator_controls::connect(session, selection, ticks_per_second) {
+        Ok(problems) => Ok(problems),
+        Err(error) => {
+            session.controls = provisional;
+            session.contact_driver = driver;
+            Err(error)
         }
     }
 }
@@ -191,18 +202,32 @@ impl CatalogStartup {
 #[derive(Default)]
 pub struct Startup {
     pub update: crate::FirmwareFile,
+    /// Optional XP4 boot ROM for booting a flash-loader SD card (`ffinit.bin` / `ffboot.bin`) from ROM reset.
+    /// Unused when the card holds no `ffinit.bin`.
+    pub boot_rom: Option<crate::FirmwareFile>,
     /// A caller's startup plan in place of the firmware's catalog application
     /// startup.
     pub plan: Option<PathBuf>,
     pub discovery: bool,
     pub quantum: Option<usize>,
     pub card_image: Option<PathBuf>,
+    /// Preserved SD card medium for slot 1 (e.g. across an in-place power cycle),
+    /// bypassing `card_image` and `card_files`.
+    pub card_medium: Option<fujimod_emulator_devices::parts::sd_card::Card>,
     pub card_files: Vec<(String, crate::media::CardFile)>,
+    /// Preserved XP4 internal NOR flash bytes (e.g. across an in-place power cycle),
+    /// bypassing pristine NOR construction and initial `camera_settings` seeding.
+    pub nor: Option<Vec<u8>>,
+    /// Preserved 16-byte battery-backed power-controller profile header (registers
+    /// 48..=55), carried alongside `nor` across an in-place power cycle.
+    pub profile_header: Option<[u8; 16]>,
     /// The run's card for SD slot 2, which fills the body's second SD host
     /// (XP4); `None` leaves that slot as the catalog declares it.
     pub second_card: Option<crate::media::CardInsert>,
     /// Initial settings for the catalog profile or an XP4 plan’s NOR journal.
     pub camera_settings: BTreeMap<String, String>,
+    /// Execution policy (`Exact` or `Interactive`).
+    pub execution_policy: fujimod_emulator_cpu::ExecutionPolicy,
 }
 
 /// Application startup facts. File references are relative to the plan's directory.
@@ -439,6 +464,9 @@ impl crate::mod_loader::Machine for Board {
 pub enum KeyWire {
     Digital(fujimod_catalog_wiring::DigitalKey),
     Analog(fujimod_catalog_wiring::AnalogKey),
+    /// A conjunction of ADC bands on several channels; a press presents one
+    /// band on each channel.
+    Analogs(Vec<fujimod_catalog_wiring::AnalogKey>),
     /// One step of a command dial; a press turns it, a release does nothing.
     Dial(fujimod_catalog_wiring::DialStep),
     /// A switch position read from several GPIO contacts together; a press
@@ -461,6 +489,9 @@ impl KeyWire {
         }
         if let Some(pattern) = fujimod_catalog_wiring::contact_pattern(selection, name)? {
             return Ok(Self::Contacts(pattern));
+        }
+        if let Some(keys) = fujimod_catalog_wiring::conjunction_keys(selection, name)? {
+            return Ok(Self::Analogs(keys));
         }
         fujimod_catalog_wiring::dial_step(selection, name)?
             .map(Self::Dial)
@@ -565,23 +596,33 @@ impl Board {
         }
     }
 
+    /// Present one ADC band's key pressed or released on its channel.
+    fn analog_input(
+        &mut self,
+        key: &fujimod_catalog_wiring::AnalogKey,
+        pressed: bool,
+    ) -> Result<(), String> {
+        let calibration = key
+            .calibration
+            .map(|location| LoadedConfiguration::new(self, location))
+            .transpose()?;
+        let (down, up) = fujimod_emulator_controls::adc_levels_from(
+            key,
+            calibration.as_ref().map(|c| c as &dyn Calibration),
+            self.adc_sample(key.channel),
+        )?;
+        self.adc_input(key.channel, if pressed { down } else { up })
+    }
+
     /// Present a key pressed or released. ADC bands whose bounds live in the
     /// firmware's configuration are read from the block the firmware has loaded.
     pub fn key_input(&mut self, wire: &KeyWire, pressed: bool) -> Result<(), String> {
         match wire {
             KeyWire::Digital(key) => self.gpio_input(key.port, key.pin, key.active == pressed),
-            KeyWire::Analog(key) => {
-                let calibration = key
-                    .calibration
-                    .map(|location| LoadedConfiguration::new(self, location))
-                    .transpose()?;
-                let (down, up) = fujimod_emulator_controls::adc_levels_from(
-                    key,
-                    calibration.as_ref().map(|c| c as &dyn Calibration),
-                    self.adc_sample(key.channel),
-                )?;
-                self.adc_input(key.channel, if pressed { down } else { up })
-            }
+            KeyWire::Analog(key) => self.analog_input(key, pressed),
+            KeyWire::Analogs(keys) => keys
+                .iter()
+                .try_for_each(|key| self.analog_input(key, pressed)),
             KeyWire::Dial(step) if pressed => match &step.counter {
                 // One firmware step is one edge, as the X-T3 discovery inputs declare.
                 DialCounter::Countdown(channel) => {
@@ -646,6 +687,8 @@ pub struct Started {
     pub engine: RunEngine,
     /// The journal copies the requested camera settings changed; null without a request.
     pub camera_settings: Value,
+    /// XP4 host input handle (lens aperture ring, GPIO, etc.) when running an XP4 body.
+    pub xp4_inputs: Option<xp4::shared::Inputs>,
 }
 
 impl crate::host::Execution for Started {
@@ -698,6 +741,12 @@ impl Started {
         match &self.board {
             Board::Shared(session) => session.board.display_frames(),
         }
+    }
+
+    /// Ask the displays for their next presented frame.
+    pub fn request_scanouts(&self) {
+        let Board::Shared(session) = &self.board;
+        session.board.request_scanouts();
     }
 
     /// Drive each scheduler window to the next requested host observation or stop.
@@ -881,7 +930,37 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         None => catalog_start(resolved, update)?,
     };
     let mut profile_registers = Vec::new();
-    let camera_settings = if startup.camera_settings.is_empty() {
+    let preserved_nor = startup.nor.is_some();
+    if let Some(nor) = startup.nor {
+        flash = Some(nor);
+    }
+    let mut card_profile_header: Option<Vec<u8>> = startup.profile_header.map(|h| h.to_vec());
+    let camera_settings = if preserved_nor {
+        let handoff_header = if resolved
+            .reference
+            .settings
+            .as_ref()
+            .and_then(|layout| layout.profile.as_ref())
+            .and_then(|profile| profile.power_register)
+            .is_some()
+        {
+            card_profile_header.clone()
+        } else if let (Some(layout), Some(nor)) =
+            (resolved.reference.settings.as_ref(), flash.as_deref())
+        {
+            fujimod_settings::build(layout, nor, &BTreeMap::new(), None)
+                .ok()
+                .and_then(|built| built.profile)
+                .map(|profile| profile.header)
+        } else {
+            None
+        };
+        if let Some(header) = &handoff_header {
+            profile_registers =
+                install_profile_header(resolved, &mut document.board, &mut images, header)?;
+        }
+        Value::Null
+    } else if startup.camera_settings.is_empty() {
         Value::Null
     } else {
         let nor = flash
@@ -893,6 +972,9 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                 nor,
                 &startup.camera_settings,
             )?;
+            if card_profile_header.is_none() {
+                card_profile_header = Some(header.to_vec());
+            }
             profile_registers =
                 install_profile_header(resolved, &mut document.board, &mut images, &header)?;
             placed
@@ -937,25 +1019,96 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         .power_supply
         .as_ref()
         .filter(|_| !body.body.durable_media.is_empty());
-    let mut board = match (body.soc.id.as_str(), document.board) {
+    // The ROM runs a card's own first stage. On a card without one it finds
+    // nothing to run, so the start is the firmware's application entry.
+    let first_stage = files.keys().any(|name| {
+        name.trim_start_matches('/')
+            .eq_ignore_ascii_case("ffinit.bin")
+    }) || startup
+        .card_medium
+        .as_ref()
+        .or(card_image.as_ref().map(|image| &image.original))
+        .is_some_and(|medium| {
+            fujimod_emulator_session::card::holds_root_file(medium, "ffinit.bin")
+        });
+    let rom_boot = match startup.boot_rom.filter(|_| first_stage) {
+        Some(file) => {
+            if body.soc.id != "xp4" {
+                return Err(format!(
+                    "boot ROM startup is not supported for {} application profiles",
+                    body.soc.id
+                ));
+            }
+            let catalog = fujimod_catalog::reference::ReferenceCatalog::bundled()
+                .map_err(|error| format!("bundled catalog: {error}"))?;
+            let facts = catalog
+                .rom_start(&resolved.configuration.firmware_id)
+                .ok_or_else(|| {
+                    format!(
+                        "{} declares no ROM start facts",
+                        resolved.configuration.firmware_id
+                    )
+                })?
+                .clone();
+            let rom = file.read(crate::firmware_file::MAX_BYTES)?;
+            let rom_region = body
+                .soc
+                .memory_regions
+                .iter()
+                .find(|r| r.kind == fujimod_catalog::reference::MemoryKind::Rom)
+                .ok_or("XP4 SoC declares no ROM memory region")?;
+            let rom_size = match rom_region.size {
+                fujimod_catalog::reference::RegionSize::Bytes { bytes } => bytes as usize,
+                _ => return Err("XP4 ROM region has non-fixed size".into()),
+            };
+            if rom.len() != rom_size {
+                return Err(format!(
+                    "boot ROM is {} bytes, expected {rom_size}",
+                    rom.len()
+                ));
+            }
+            if format!("{:x}", Sha256::digest(&rom)) != facts.boot_rom.sha256 {
+                return Err("boot ROM SHA-256 differs from the firmware's rom-start facts".into());
+            }
+            let rom_base = rom_region.base;
+            Some((rom_base, rom, facts))
+        }
+        None => None,
+    };
+    let (mut board, xp4_inputs) = match (body.soc.id.as_str(), document.board) {
         ("xp4", Plan::Xp4 { registers, labels }) => {
             fujimod_emulator::board::factory::validate_engine(
                 engine,
                 [fujimod_emulator_cpu::Model::CortexA7],
             )?;
+            let registers = match &rom_boot {
+                Some((rom_base, _, _)) => {
+                    vec![vec![(Register::Pc, *rom_base)]; body.soc.processors.len()]
+                }
+                None => registers,
+            };
             let files = files.into_iter().collect::<Vec<_>>();
-            let (card_files, media) = match &card_image {
-                Some(image) => (
-                    Vec::new(),
-                    vec![(
-                        0,
-                        fujimod_emulator_session::card::merge_files(
-                            image.original.clone(),
-                            &files,
-                        )?,
-                    )],
-                ),
-                None => (files, Vec::new()),
+            let (card_files, media) = if let Some(card) = startup.card_medium {
+                (Vec::new(), vec![(0, card)])
+            } else {
+                match &card_image {
+                    Some(image) => (
+                        Vec::new(),
+                        vec![(
+                            0,
+                            fujimod_emulator_session::card::merge_files(
+                                image.original.clone(),
+                                &files,
+                            )?,
+                        )],
+                    ),
+                    None => (files, Vec::new()),
+                }
+            };
+            // A restart of a ROM start runs the ROM again, not the application.
+            let restart_images = match &rom_boot {
+                Some((rom_base, rom, _)) => vec![(*rom_base, rom.clone())].into(),
+                None => images.clone(),
             };
             let inputs = Xp4Inputs {
                 profile_registers,
@@ -965,11 +1118,14 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                 card_files,
                 media,
                 second_card: startup.second_card,
+                rom_start: rom_boot.as_ref().map(|(_, _, facts)| facts.clone()),
+                card_profile_header,
                 mode,
                 engine,
                 quantum,
+                execution_policy: startup.execution_policy,
             };
-            let mut session = xp4_session(resolved, &inputs, None)?;
+            let (mut session, xp4_inputs) = xp4_session(resolved, &inputs, None)?;
             if let Some(supply) = supply {
                 let cycle = crate::catalog_power_cycle(
                     &session,
@@ -978,12 +1134,12 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                     Box::new(Xp4Restart {
                         resolved: resolved.clone(),
                         inputs,
-                        images: images.clone(),
+                        images: restart_images,
                     }),
                 )?;
                 session.configure_power_cycle(cycle)?;
             }
-            Board::Shared(Box::new(session))
+            (Board::Shared(Box::new(session)), Some(xp4_inputs))
         }
         (
             "xpp",
@@ -1041,12 +1197,20 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                 )?;
                 session.configure_power_cycle(cycle)?;
             }
-            Board::Shared(Box::new(session))
+            (Board::Shared(Box::new(session)), None)
         }
         _ => return Err("application startup plan does not match the selected processor".into()),
     };
     let Board::Shared(session) = &mut board;
-    let ticks_per_second = initialize_application(session, resolved, &images, mode)?;
+    let ticks_per_second = if let Some((rom_base, rom, _)) = rom_boot {
+        session.board.write_physical(rom_base, &rom)?;
+        match resolved.inputs.as_ref() {
+            Some(RunInputs::Xp4(inputs)) => inputs.ticks_per_second,
+            _ => 54_000_000,
+        }
+    } else {
+        initialize_application(session, resolved, &images, mode)?
+    };
     Ok(Started {
         board,
         card_image,
@@ -1054,6 +1218,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
         ticks_per_second,
         engine,
         camera_settings,
+        xp4_inputs,
     })
 }
 
@@ -1202,6 +1367,74 @@ fn xpp_session(
     Ok(session)
 }
 
+/// A cold restart of a body whose power supply hold declares `loader_offset`:
+/// its loader copies the words the power controller retained while off into the
+/// handoff block at that offset, and an application start has no loader, so the
+/// restart places them there itself. This is the power-cycle counterpart of the
+/// settings profile header a first start places at the profile's own
+/// `loader_offset` (`install_profile_header`). Evidence: X100V 3.01 retains
+/// registers 48..55 and its kernel writes them back from its copy of the block
+/// (base 0x82afc, + 0x148) at 0x10c00dc; with a zero header the cold start
+/// repeats first-start setup.
+fn loader_retained_words(
+    session: &Session,
+    resolved: &ResolvedConfiguration,
+    images: &[(u64, Vec<u8>)],
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let mut images = images.to_vec();
+    let Some(hold) = resolved
+        .reference
+        .body
+        .power_supply
+        .as_ref()
+        .and_then(|supply| supply.serial_hold.as_ref())
+    else {
+        return Ok(images);
+    };
+    let Some(offset) = hold.loader_offset else {
+        return Ok(images);
+    };
+    let controller = resolved
+        .reference
+        .soc
+        .blocks
+        .iter()
+        .find(|block| block.id == hold.controller)
+        .ok_or_else(|| format!("Unknown power controller {}", hold.controller))?;
+    let words = xp4::shared::retained_power_words(session, controller.base)?
+        .ok_or("power controller retains no supply words")?;
+    let address = resolved
+        .reference
+        .application_startup
+        .as_ref()
+        .ok_or("retained loader words need a catalog startup record")?
+        .loader_handoff
+        .address;
+    place_handoff_words(&mut images, address, offset, &words)?;
+    Ok(images)
+}
+
+/// Writes `words` as little-endian u16s at `offset` into the image loaded at `handoff`.
+fn place_handoff_words(
+    images: &mut [(u64, Vec<u8>)],
+    handoff: u64,
+    offset: u64,
+    words: &[u16],
+) -> Result<(), String> {
+    let (_, block) = images
+        .iter_mut()
+        .find(|(base, _)| *base == handoff)
+        .ok_or("retained loader words need the loader handoff image")?;
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let start = usize::try_from(offset).map_err(|_| "loader offset is too large")?;
+    block
+        .get_mut(start..)
+        .and_then(|rest| rest.get_mut(..bytes.len()))
+        .ok_or("retained loader words are outside the loader handoff")?
+        .copy_from_slice(&bytes);
+    Ok(())
+}
+
 impl ColdBoot for Xp4Restart {
     fn build(
         &mut self,
@@ -1209,12 +1442,18 @@ impl ColdBoot for Xp4Restart {
         counts: Vec<u64>,
         retained: Vec<u8>,
     ) -> Result<ColdEpoch, String> {
-        let mut session = xp4_session(
+        let (mut session, _) = xp4_session(
             &self.resolved,
             &self.inputs,
             Some((tick, counts, &retained)),
         )?;
-        initialize_application(&mut session, &self.resolved, &self.images, self.inputs.mode)?;
+        // After a ROM start the card's own loader reads the retained registers.
+        let images = if self.inputs.rom_start.is_some() {
+            self.images.to_vec()
+        } else {
+            loader_retained_words(&session, &self.resolved, &self.images)?
+        };
+        initialize_application(&mut session, &self.resolved, &images, self.inputs.mode)?;
         let name = &self
             .resolved
             .reference
@@ -1238,9 +1477,59 @@ struct Xp4Inputs {
     card_files: Vec<(String, Vec<u8>)>,
     media: Vec<(usize, fujimod_emulator_devices::parts::sd_card::Card)>,
     second_card: Option<crate::media::CardInsert>,
+    rom_start: Option<fujimod_catalog::rom_start::FirmwareRomStart>,
+    card_profile_header: Option<Vec<u8>>,
     mode: Mode,
     engine: RunEngine,
     quantum: usize,
+    execution_policy: fujimod_emulator_cpu::ExecutionPolicy,
+}
+
+/// Profile header words start in the power controller's registers. A checksum
+/// controller declares its register file, so each word replaces a declared input.
+/// A plain power controller (`power_spi`) takes them as initial inputs when its
+/// supply hold retains those registers through power-off, as the X100V's holds
+/// registers 48..55: the state of a controller that kept a profile while off.
+fn place_profile_registers(
+    resolved: &ResolvedConfiguration,
+    definition: &mut Value,
+    registers: &[(u8, u16)],
+) -> Result<(), String> {
+    if let Some(inputs) = definition
+        .get_mut("checksum_power_spi")
+        .and_then(|peer| peer.get_mut(5))
+        .and_then(Value::as_object_mut)
+    {
+        for &(register, word) in registers {
+            let input = inputs
+                .get_mut(&register.to_string())
+                .ok_or_else(|| format!("power controller has no profile register {register}"))?;
+            *input = json!(word);
+        }
+        return Ok(());
+    }
+    let retained = resolved
+        .reference
+        .body
+        .power_supply
+        .as_ref()
+        .and_then(|supply| supply.serial_hold.as_ref())
+        .map(|hold| hold.retained_registers.as_slice())
+        .unwrap_or_default();
+    let inputs = definition
+        .get_mut("power_spi")
+        .and_then(|peer| peer.get_mut(5))
+        .and_then(Value::as_object_mut)
+        .ok_or("profile header needs an SPI power controller")?;
+    for &(register, word) in registers {
+        if !retained.contains(&register) {
+            return Err(format!(
+                "power controller does not retain profile register {register}"
+            ));
+        }
+        inputs.insert(register.to_string(), json!(word));
+    }
+    Ok(())
 }
 
 /// An XP4 run on the shared board. The board comes from the catalog; the
@@ -1249,7 +1538,7 @@ fn xp4_session(
     resolved: &ResolvedConfiguration,
     inputs: &Xp4Inputs,
     epoch: Option<(u64, Vec<u64>, &[u8])>,
-) -> Result<Session, String> {
+) -> Result<(Session, xp4::shared::Inputs), String> {
     let processors = &resolved.reference.soc.processors;
     if inputs.registers.len() != processors.len() {
         return Err("XP4 startup plan core count differs from the selected SoC".into());
@@ -1267,16 +1556,30 @@ fn xp4_session(
     let mut definition =
         xp4::catalog::definition(resolved, inputs.registers.clone(), &inputs.labels)?;
     if !inputs.profile_registers.is_empty() {
-        let inputs_map = definition
-            .get_mut("checksum_power_spi")
-            .and_then(|peer| peer.get_mut(5))
+        place_profile_registers(resolved, &mut definition, &inputs.profile_registers)?;
+    }
+    if let Some(rom_start) = &inputs.rom_start {
+        apply_xp4_rom_boot(
+            &mut definition,
+            resolved,
+            rom_start,
+            inputs.card_profile_header.as_deref(),
+        )?;
+    } else if let Some(header) = inputs.card_profile_header.as_deref() {
+        // Only a plain power controller keeps the settings header in registers
+        // 48..=55. A checksum controller has other words there, the X-T4's
+        // battery readings among them; `profile_registers` holds its header.
+        if let Some(regs) = definition
+            .get_mut("power_spi")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.get_mut(5))
             .and_then(Value::as_object_mut)
-            .ok_or("profile header needs a checksum SPI power controller")?;
-        for &(register, word) in &inputs.profile_registers {
-            let input = inputs_map
-                .get_mut(&register.to_string())
-                .ok_or_else(|| format!("power controller has no profile register {register}"))?;
-            *input = json!(word);
+        {
+            for (index, &chunk) in header.as_chunks::<2>().0.iter().enumerate() {
+                let key = (0x30 + index).to_string();
+                let word = u16::from_le_bytes(chunk);
+                regs.insert(key, json!(word));
+            }
         }
     }
     if let Some(card) = &inputs.second_card {
@@ -1288,7 +1591,7 @@ fn xp4_session(
         numerator: rate.0,
         denominator: rate.1,
     };
-    let execution = crate::graph::assemble_with_starts(
+    let mut execution = crate::graph::assemble_with_starts(
         &resolved.reference,
         resolved.dram_address_space_limit_bytes()?,
         rate,
@@ -1296,6 +1599,72 @@ fn xp4_session(
         resolved.configuration.cpu_backend(),
         &starts,
     )?;
+    if inputs.rom_start.is_some() {
+        let soc = &resolved.reference.soc;
+        let rom_region = soc
+            .memory_regions
+            .iter()
+            .find(|r| r.kind == fujimod_catalog::reference::MemoryKind::Rom)
+            .ok_or("XP4 SoC declares no ROM memory region")?;
+        let sram_region = soc
+            .memory_regions
+            .iter()
+            .find(|r| r.kind == fujimod_catalog::reference::MemoryKind::Sram)
+            .ok_or("XP4 SoC declares no SRAM memory region")?;
+        let rom_size = match rom_region.size {
+            fujimod_catalog::reference::RegionSize::Bytes { bytes } => bytes as usize,
+            _ => return Err("XP4 ROM region has non-fixed size".into()),
+        };
+        let sram_size = match sram_region.size {
+            fujimod_catalog::reference::RegionSize::Bytes { bytes } => bytes as usize,
+            _ => return Err("XP4 SRAM region has non-fixed size".into()),
+        };
+        let overlaps_rom_or_sram = |base: u64, size: usize| {
+            let end = base.saturating_add(size as u64);
+            (base < rom_region.base + rom_size as u64 && end > rom_region.base)
+                || (base < sram_region.base + sram_size as u64 && end > sram_region.base)
+        };
+        execution
+            .ram
+            .retain(|r| !overlaps_rom_or_sram(r.base, r.size));
+        execution.ram.push(fujimod_emulator::board::factory::Ram {
+            base: rom_region.base,
+            size: rom_size,
+        });
+        execution.ram.push(fujimod_emulator::board::factory::Ram {
+            base: sram_region.base,
+            size: sram_size,
+        });
+        execution
+            .mappings
+            .retain(|m| !overlaps_rom_or_sram(m.address, m.size));
+        for core in 0..execution.processors.len() {
+            execution
+                .mappings
+                .push(fujimod_emulator::board::factory::MemoryMap {
+                    core,
+                    address: rom_region.base,
+                    physical: rom_region.base,
+                    size: rom_size,
+                    permissions: 5,
+                });
+            execution
+                .mappings
+                .push(fujimod_emulator::board::factory::MemoryMap {
+                    core,
+                    address: sram_region.base,
+                    physical: sram_region.base,
+                    size: sram_size,
+                    permissions: 7,
+                });
+        }
+    }
+    if inputs.execution_policy == fujimod_emulator_cpu::ExecutionPolicy::Interactive
+        && definition.get("parallel_windows").is_none()
+        && let Some(width) = resolved.processor_emulation()?.parallel_windows
+    {
+        definition["parallel_windows"] = json!(width);
+    }
     let devices = serde_json::from_value::<xp4::Definition>(definition.clone())
         .map_err(|error| format!("XP4 board definition: {error}"))?;
     let mut report = definition;
@@ -1310,7 +1679,7 @@ fn xp4_session(
         "devices": report,
     });
     let retained = epoch.as_ref().map(|(_, _, retained)| *retained);
-    let (mut session, _) = xp4::shared::build_at_epoch(
+    let (mut session, xp4_inputs) = xp4::shared::build_at_epoch(
         execution,
         devices,
         inputs.flash.clone(),
@@ -1323,6 +1692,11 @@ fn xp4_session(
         Vec::new(),
         epoch.map(|(tick, counts, _)| (tick, counts)),
     )?;
+    if inputs.execution_policy != fujimod_emulator_cpu::ExecutionPolicy::Exact {
+        session
+            .board
+            .set_execution_policy(inputs.execution_policy)?;
+    }
     if let Some(supply) = &resolved.reference.body.power_supply
         && !resolved.reference.body.durable_media.is_empty()
     {
@@ -1349,7 +1723,10 @@ fn xp4_session(
             retained,
         )?;
     }
-    Ok(session)
+    if inputs.rom_start.is_none() && inputs.flash.is_some() {
+        xp4::shared::configure_flash_geometry(&mut session)?;
+    }
+    Ok((session, xp4_inputs))
 }
 
 /// The physical controls need the names and resting levels of their device owners.
@@ -1388,7 +1765,150 @@ fn xp4_contact_nodes(devices: &xp4::Definition) -> Value {
             }]},
         }));
     }
+    if let Some(lens) = &devices.xp4_lens_link {
+        nodes.push(json!({
+            "name": xp4::shared::spi_node_name(lens.base),
+            "model": {"kind": "spi-controller"},
+        }));
+    }
     json!(nodes)
+}
+
+/// Configure an XP4 board definition to start in the boot ROM (`ffinit.bin` /
+/// `ffboot.bin`) instead of the firmware's application entry.
+///
+/// The first stage runs from the SoC's ROM and boot SRAM, so the definition
+/// maps both regions, presents the boot-source strap word, exposes the
+/// register ranges and fixed words the first stage writes, supplies the power
+/// controller's reset registers, and declares the controller and pad states
+/// under which mapped NOR reads return array data.
+fn apply_xp4_rom_boot(
+    definition: &mut Value,
+    resolved: &ResolvedConfiguration,
+    facts: &fujimod_catalog::rom_start::FirmwareRomStart,
+    card_profile_header: Option<&[u8]>,
+) -> Result<(), String> {
+    let soc = &resolved.reference.soc;
+    let rom_region = soc
+        .memory_regions
+        .iter()
+        .find(|r| r.kind == fujimod_catalog::reference::MemoryKind::Rom)
+        .ok_or("XP4 SoC declares no ROM memory region")?;
+    let sram_region = soc
+        .memory_regions
+        .iter()
+        .find(|r| r.kind == fujimod_catalog::reference::MemoryKind::Sram)
+        .ok_or("XP4 SoC declares no SRAM memory region")?;
+    let rom_size = match rom_region.size {
+        fujimod_catalog::reference::RegionSize::Bytes { bytes } => bytes,
+        _ => return Err("XP4 ROM region has non-fixed size".into()),
+    };
+    let sram_size = match sram_region.size {
+        fujimod_catalog::reference::RegionSize::Bytes { bytes } => bytes,
+        _ => return Err("XP4 SRAM region has non-fixed size".into()),
+    };
+    let (rom_base, sram_base) = (rom_region.base, sram_region.base);
+    let strap_block = soc
+        .blocks
+        .iter()
+        .find(|block| block.id == facts.boot_strap.block_id)
+        .ok_or_else(|| {
+            format!(
+                "XP4 SoC declares no boot strap block {}",
+                facts.boot_strap.block_id
+            )
+        })?;
+
+    if let Some(regions) = definition
+        .get_mut("memory_regions")
+        .and_then(Value::as_array_mut)
+    {
+        regions.retain(|r| {
+            let base = r.get("base").and_then(Value::as_u64).unwrap_or(0);
+            !(sram_base <= base && base < sram_base + sram_size)
+        });
+        regions.push(json!({"base": rom_base, "size": rom_size, "permissions": 5}));
+        regions.push(json!({"base": sram_base, "size": sram_size, "permissions": 7}));
+    }
+
+    if let Some(banks) = definition
+        .get_mut("register_banks")
+        .and_then(Value::as_array_mut)
+    {
+        for bank in &facts.last_write_banks {
+            banks.push(json!([bank.base, bank.end]));
+        }
+    }
+
+    let mut fixed_map: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+    for block in &facts.fixed_words {
+        let words = block
+            .words
+            .iter()
+            .map(|w| json!([w.offset, w.value]))
+            .collect::<Vec<_>>();
+        fixed_map.insert(block.base, words);
+    }
+    if let Some(blocks) = definition
+        .get_mut("xpp_register_blocks")
+        .and_then(Value::as_array_mut)
+    {
+        blocks.push(json!({
+            "base": strap_block.base,
+            "size": strap_block.size,
+            "idle": [],
+            "frames": null,
+            "job": null,
+            "commands": [],
+            "fixed": [[0, facts.boot_strap.sd_card_word]]
+        }));
+        for block in blocks.iter_mut() {
+            let base = block.get("base").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(extra) = fixed_map.remove(&base)
+                && let Some(fixed) = block.get_mut("fixed").and_then(Value::as_array_mut)
+            {
+                fixed.extend(extra);
+            }
+        }
+    }
+
+    if !facts.power_inputs.is_empty() || card_profile_header.is_some() {
+        let power_key = if definition.get("power_spi").is_some_and(|v| !v.is_null()) {
+            "power_spi"
+        } else {
+            "checksum_power_spi"
+        };
+        if let Some(regs) = definition
+            .get_mut(power_key)
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.get_mut(5))
+            .and_then(Value::as_object_mut)
+        {
+            for input in &facts.power_inputs {
+                regs.insert(input.register.to_string(), json!(input.value));
+            }
+            // As in `xp4_session`, a checksum controller has other words there.
+            if let Some(header) = card_profile_header
+                && power_key == "power_spi"
+            {
+                for (index, &chunk) in header.as_chunks::<2>().0.iter().enumerate() {
+                    let key = (0x30 + index).to_string();
+                    let word = u16::from_le_bytes(chunk);
+                    regs.insert(key, json!(word));
+                }
+            }
+        }
+    }
+
+    if let Some(cycles) = resolved.processor_emulation()?.pmu_cycles_per_tick {
+        definition["pmu_cycles_per_tick"] = json!(cycles);
+    }
+
+    if let Some(mapped) = &resolved.processor_emulation()?.storage_mapped_read {
+        definition["storage_mapped_read"] = serde_json::to_value(mapped)
+            .map_err(|error| format!("serialize storage_mapped_read: {error}"))?;
+    }
+    Ok(())
 }
 
 /// The run's card for SD slot 2 fills the second SD host of an XP4 board
@@ -1408,6 +1928,20 @@ fn second_slot(
         .get_mut(1)
         .ok_or_else(|| format!("body {body} has one SD card slot, not slot 2"))?;
     host["card_absent"] = json!(!card.present);
+    // Keep XP4's active-low slot-2 card-detect pad (port 10 bit 8) in sync
+    // with `card.present` so inserting or removing slot 2 matches the host.
+    if let Some(port10) = definition["gpio"]
+        .as_array()
+        .and_then(|ports| ports.get(10))
+        .and_then(Value::as_u64)
+    {
+        let updated = if card.present {
+            port10 & !(1 << 8)
+        } else {
+            port10 | (1 << 8)
+        };
+        definition["gpio"][10] = json!(updated);
+    }
     Ok(())
 }
 
@@ -1471,6 +2005,33 @@ mod tests {
         io::{Read, Seek, SeekFrom, Write},
     };
 
+    /// The retained words land little-endian, in order, at the offset of the handoff
+    /// image only (X100V 3.01: the words of power registers 48..55 at + 0x148).
+    #[test]
+    fn retained_words_are_placed_in_the_handoff_image_at_its_offset() {
+        let mut images = vec![(0x1000, vec![0u8; 8]), (0x82afc, vec![0u8; 0x160])];
+        let words = [0, 0, 0x07d0, 0xff01, 0x8000, 0x03e8, 0x001c, 0xf8aa];
+        place_handoff_words(&mut images, 0x82afc, 0x148, &words).unwrap();
+        assert_eq!(images[0].1, [0; 8]);
+        let block = &images[1].1;
+        assert_eq!(
+            block[0x148..0x158],
+            [
+                0, 0, 0, 0, 0xd0, 0x07, 0x01, 0xff, 0, 0x80, 0xe8, 0x03, 0x1c, 0, 0xaa, 0xf8
+            ]
+        );
+        assert!(
+            block[..0x148]
+                .iter()
+                .chain(&block[0x158..])
+                .all(|&b| b == 0)
+        );
+        // Words past the end of the block, or a missing handoff image, are refused.
+        assert!(place_handoff_words(&mut images, 0x82afc, 0x158, &words).is_err());
+        assert!(place_handoff_words(&mut images, 0x82afc, u64::MAX, &words).is_err());
+        assert!(place_handoff_words(&mut images, 0x2000, 0, &words).is_err());
+    }
+
     #[test]
     fn application_lens_selection_is_local_to_the_requested_mount() {
         let request = |value| {
@@ -1507,6 +2068,7 @@ mod tests {
         for (id, first) in [
             ("xt4-212", Some(31)),
             ("xe4-201", Some(42)),
+            ("xt30ii-204", Some(42)),
             ("xt3-511", None),
             ("xt30-201", None),
         ] {
@@ -1539,6 +2101,35 @@ mod tests {
         }
     }
 
+    /// The X100V keeps a sixteen-byte header in power registers 48..55 of a plain
+    /// power controller, which takes the words as initial inputs because its supply
+    /// hold retains those registers; a register it does not retain is refused.
+    #[test]
+    fn x100v_profile_header_starts_in_its_retained_power_registers() {
+        let resolved = ResolvedConfiguration::from_records("x100v-301").unwrap();
+        let startup = resolved.reference.application_startup.as_ref().unwrap();
+        let mut images = [(startup.loader_handoff.address, startup.handoff_block())];
+        let mut plan = Plan::Xp4 {
+            registers: Vec::new(),
+            labels: Vec::new(),
+        };
+        let header: Vec<u8> = (1..=16).collect();
+        let words = install_profile_header(&resolved, &mut plan, &mut images, &header).unwrap();
+        assert_eq!(images[0].1[0x148..0x158], header[..]);
+        assert_eq!(words.len(), 8);
+        assert_eq!((words[0], words[7]), ((48, 0x0201), (55, 0x100f)));
+        let mut definition = json!({"power_spi": [0, false, 12, 5, true, {"0": 64511}, 54000000]});
+        place_profile_registers(&resolved, &mut definition, &words).unwrap();
+        let inputs = &definition["power_spi"][5];
+        assert_eq!(
+            (inputs["0"].clone(), inputs["48"].clone()),
+            (json!(64511), json!(0x0201))
+        );
+        assert_eq!(inputs["55"], json!(0x100f));
+        assert!(place_profile_registers(&resolved, &mut definition, &[(18, 1)]).is_err());
+        assert!(place_profile_registers(&resolved, &mut json!({}), &words).is_err());
+    }
+
     #[test]
     fn sub_cpu_serves_the_complete_application_profile_header() {
         for id in ["xt2-441", "xt20-211"] {
@@ -1567,12 +2158,25 @@ mod tests {
 
     #[test]
     fn a_run_card_for_slot_two_fills_the_second_sd_host_only() {
-        let hosts = || json!({"sd_hosts": [{"card_absent": false}, {"card_absent": true}]});
+        let hosts = || {
+            json!({
+                "sd_hosts": [{"card_absent": false}, {"card_absent": true}],
+                "gpio": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0]
+            })
+        };
         let mut filled = hosts();
         let card = crate::media::CardInsert::default();
         second_slot(&mut filled, "xt3", &card).unwrap();
         assert_eq!(filled["sd_hosts"][0], hosts()["sd_hosts"][0]);
         assert_eq!(filled["sd_hosts"][1], json!({"card_absent": false}));
+        assert_eq!(filled["gpio"][10], json!(0));
+        let absent = crate::media::CardInsert {
+            present: false,
+            ..Default::default()
+        };
+        second_slot(&mut filled, "xt3", &absent).unwrap();
+        assert_eq!(filled["sd_hosts"][1], json!({"card_absent": true}));
+        assert_eq!(filled["gpio"][10], json!(256));
         let mut one = json!({"sd_hosts": [{"card_absent": false}]});
         let error = second_slot(&mut one, "xe3", &card).unwrap_err();
         assert_eq!(error, "body xe3 has one SD card slot, not slot 2");
@@ -1738,6 +2342,152 @@ mod tests {
     }
 
     #[test]
+    fn shutter_debug_keys_resolve_to_their_gpio_contacts() {
+        for (id, key, pin) in [
+            ("xh1-215", "S1", 0),
+            ("xh1-215", "S2", 1),
+            ("xt20-211", "S1", 0),
+        ] {
+            let wire = KeyWire::resolve(&selection(id), key);
+            assert!(
+                matches!(
+                    &wire,
+                    Ok(KeyWire::Digital(contact)) if contact.port == 0 && contact.pin == pin
+                ),
+                "{id} {key}: {}",
+                wire.err().unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
+    fn xt3_rom_boot_definition_deserializes() {
+        let resolved = ResolvedConfiguration::bundled("xt3-511").unwrap();
+        let catalog = fujimod_catalog::reference::ReferenceCatalog::bundled().unwrap();
+        let facts = catalog.rom_start("xt3-511").unwrap();
+        let registers =
+            vec![vec![(Register::Pc, 0xfff0_0000)]; resolved.reference.soc.processors.len()];
+        let mut definition = xp4::catalog::definition(&resolved, registers, &[]).unwrap();
+        apply_xp4_rom_boot(&mut definition, &resolved, facts, None).unwrap();
+        let parsed: xp4::Definition = serde_json::from_value(definition).unwrap();
+        assert!(parsed.storage_mapped_read.is_some());
+        let registers =
+            vec![vec![(Register::Pc, 0xfff0_0000)]; resolved.reference.soc.processors.len()];
+        let (mut session, _) = xp4_session(
+            &resolved,
+            &Xp4Inputs {
+                profile_registers: Vec::new(),
+                registers,
+                labels: Vec::new(),
+                flash: None,
+                card_files: Vec::new(),
+                media: Vec::new(),
+                second_card: None,
+                rom_start: Some(facts.clone()),
+                card_profile_header: None,
+                mode: Mode::Strict,
+                engine: RunEngine::Unicorn,
+                quantum: 1000,
+                execution_policy: fujimod_emulator_cpu::ExecutionPolicy::Exact,
+            },
+            None,
+        )
+        .unwrap();
+        // Write ARM32 `b .` (0xeafffffe) at ROM reset vector 0xfff00000 and verify fetch/exec works.
+        assert!(session.definition["execution"].is_object());
+        let mut rom = vec![0u8; 0x8000];
+        rom[..4].copy_from_slice(&0xeaff_fffeu32.to_le_bytes());
+        session.board.write_physical(0xfff0_0000, &rom).unwrap();
+        session.board.run_for_instructions(16, 16).unwrap();
+    }
+
+    /// Registers 48..=55 keep the settings header on a plain power controller
+    /// only. The X-T4's checksum controller answers battery readings at 48 and 49.
+    #[test]
+    fn settings_header_leaves_checksum_power_inputs_as_declared() {
+        let catalog = fujimod_catalog::reference::ReferenceCatalog::bundled().unwrap();
+        let header: Vec<u8> = (1..=16).collect();
+        for (id, controller) in [
+            ("xt3-511", "power_spi"),
+            ("xt30-201", "power_spi"),
+            ("x100v-301", "power_spi"),
+            ("xt4-212", "checksum_power_spi"),
+            ("xs10-311", "checksum_power_spi"),
+            ("xe4-201", "checksum_power_spi"),
+            ("xt30ii-204", "checksum_power_spi"),
+        ] {
+            let resolved = ResolvedConfiguration::from_records(id).unwrap();
+            let registers =
+                vec![vec![(Register::Pc, 0xfff0_0000)]; resolved.reference.soc.processors.len()];
+            let body = xp4::catalog::definition(&resolved, registers.clone(), &[]).unwrap();
+            let declared = body[controller][5].as_object().expect(id);
+            for rom_start in [None, catalog.rom_start(id).cloned()] {
+                let (session, _) = xp4_session(
+                    &resolved,
+                    &Xp4Inputs {
+                        profile_registers: Vec::new(),
+                        registers: registers.clone(),
+                        labels: Vec::new(),
+                        flash: None,
+                        card_files: Vec::new(),
+                        media: Vec::new(),
+                        second_card: None,
+                        rom_start,
+                        card_profile_header: Some(header.clone()),
+                        mode: Mode::Strict,
+                        engine: RunEngine::Unicorn,
+                        quantum: 1000,
+                        execution_policy: fujimod_emulator_cpu::ExecutionPolicy::Exact,
+                    },
+                    None,
+                )
+                .unwrap();
+                let served = &session.definition["devices"][controller][5];
+                for (register, word) in (48..).zip(header.as_chunks::<2>().0) {
+                    let register = register.to_string();
+                    let kept = json!(u16::from_le_bytes(*word));
+                    let expected = if controller == "power_spi" {
+                        Some(&kept)
+                    } else {
+                        declared.get(&register)
+                    };
+                    assert_eq!(served.get(&register), expected, "{id} register {register}");
+                }
+            }
+        }
+    }
+
+    /// The X100V's record serves a card's first stage the SD card strap, its
+    /// power inputs and the settings header.
+    #[test]
+    fn x100v_rom_start_serves_the_first_stage_its_inputs() {
+        let resolved = ResolvedConfiguration::from_records("x100v-301").unwrap();
+        let catalog = fujimod_catalog::reference::ReferenceCatalog::bundled().unwrap();
+        let facts = catalog.rom_start("x100v-301").unwrap();
+        let registers = vec![Vec::new(); resolved.reference.soc.processors.len()];
+        let mut definition = xp4::catalog::definition(&resolved, registers, &[]).unwrap();
+        apply_xp4_rom_boot(&mut definition, &resolved, facts, Some(&[1, 2, 3, 4])).unwrap();
+        let strap = definition["xpp_register_blocks"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(strap["fixed"], json!([[0, 0]]));
+        let power = ["power_spi", "checksum_power_spi"]
+            .into_iter()
+            .find_map(|kind| definition[kind].get(5))
+            .unwrap();
+        for input in &facts.power_inputs {
+            assert_eq!(power[input.register.to_string()], json!(input.value));
+        }
+        assert_eq!(
+            (&power["48"], &power["49"]),
+            (&json!(0x0201), &json!(0x0403))
+        );
+        serde_json::from_value::<xp4::Definition>(definition).unwrap();
+    }
+
+    #[test]
     fn command_dial_step_schedules_a_shared_xp4_countdown_edge() {
         let definition = serde_json::from_value(json!({
             "ram_size": 65536,
@@ -1801,7 +2551,7 @@ mod shared_board_tests {
             .map(|path| bytes(directory, path))
             .transpose()
             .unwrap();
-        let session = xp4_session(
+        let (session, _) = xp4_session(
             &resolved,
             &Xp4Inputs {
                 profile_registers: Vec::new(),
@@ -1811,9 +2561,12 @@ mod shared_board_tests {
                 card_files: Vec::new(),
                 media: Vec::new(),
                 second_card: None,
+                rom_start: None,
+                card_profile_header: None,
                 mode: Mode::Strict,
                 engine: RunEngine::Unicorn,
                 quantum: 1000,
+                execution_policy: fujimod_emulator_cpu::ExecutionPolicy::Exact,
             },
             None,
         )

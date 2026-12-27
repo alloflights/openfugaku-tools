@@ -367,7 +367,7 @@ impl Preview {
         }
         self
     }
-    /// The statistics input buffer ends each frame one sensor frame after the previous one
+    /// The statistics input buffer completes its frames with the sensor's
     /// ([`InputBuffer::with_frame_clock`]); RIFP runs are unaffected.
     pub fn with_frame_clock(self, sensor: fujimod_emulator_sensor_input::sensor::Sensor) -> Self {
         match self {
@@ -599,8 +599,14 @@ impl Device for Rifp {
                 && r(0x0c) | r(0x10) & 7 != 0
                 && r(0x40) | r(0x44) & 7 == 0
                 && let Some(job) = still.output.take_deferred()
-                && let Err(e) =
-                    super::still::rifp_into_resz_with_lut(cx, r, raw, &job, still.film_lut.as_ref())
+                && let Err(e) = super::still::rifp_into_resz_with_lut(
+                    cx,
+                    r,
+                    raw,
+                    still.sensor.cfa(),
+                    &job,
+                    still.film_lut.as_ref(),
+                )
             {
                 // As for the other movie starts: one the model cannot follow is logged.
                 if job.two_plane() {
@@ -638,7 +644,13 @@ impl Device for Rifp {
                 && r(0x0c) | r(0x10) & 7 != 0
                 && r(0x40) | r(0x44) & 7 != 0
             {
-                match super::still::rifp_run_with_lut(cx, r, raw, still.film_lut.as_ref()) {
+                match super::still::rifp_run_with_lut(
+                    cx,
+                    r,
+                    raw,
+                    still.sensor.cfa(),
+                    still.film_lut.as_ref(),
+                ) {
                     Ok(picture) => {
                         self.state.yc_output = Some(picture);
                         still.output.set(Some(picture));

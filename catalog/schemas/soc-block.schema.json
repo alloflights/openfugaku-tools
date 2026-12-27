@@ -2970,6 +2970,25 @@
         },
         {
           "additionalProperties": false,
+          "description": "Main power-hold output word: writing 0 releases power and turns the board off.",
+          "properties": {
+            "basis": {
+              "description": "Evidence for this device selection.",
+              "type": "string"
+            },
+            "model": {
+              "const": "power_hold",
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "basis"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Address that only discards reads.",
           "properties": {
             "basis": {
@@ -3124,6 +3143,17 @@
       "additionalProperties": false,
       "description": "Job law of a register block, with its interrupt line on the block.",
       "properties": {
+        "completion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegisterJobCompletion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override the default start-bit or interrupt behavior at completion."
+        },
         "start": {
           "$ref": "#/$defs/HardwareRegisterIdleBits",
           "description": "Start bit."
@@ -3834,6 +3864,21 @@
         "value"
       ],
       "type": "object"
+    },
+    "RegisterJobCompletion": {
+      "description": "Optional completion behavior for a register block's job.",
+      "oneOf": [
+        {
+          "const": "clear_start_on_status",
+          "description": "Clear the start strobe when setting the status bit.",
+          "type": "string"
+        },
+        {
+          "const": "hold_irq_until_reset",
+          "description": "Clear the start bit and leave the interrupt asserted for an external reset.",
+          "type": "string"
+        }
+      ]
     },
     "RegisterReads": {
       "description": "What reads of a register return in place of its last write.",

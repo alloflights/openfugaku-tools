@@ -27,7 +27,13 @@ pub mod family {
     /// Zoom state: the zoom ring's step and its fraction, zero because the
     /// ring rests on a step, in the layout the body decodes
     /// ([`super::ZoomStateLayout`]). STATUS bit 0x20 says the ring moved.
+    /// [`ZOOM_PULSE`] in the request asks for the zoom drive's position instead.
     pub const ZOOM_STATE: u16 = 0x24;
+    /// ZOOM_STATE request bit: answer with the position of a power zoom lens's
+    /// zoom drive, a signed 15-bit pulse count (bit 15 of the reply is an error).
+    /// The X-S20 3.30 names it the zoom pulse and asks only a lens whose class
+    /// code has `P` as its third letter (0x01534dd4, 0x0156ea90).
+    pub const ZOOM_PULSE: u16 = 0x8000;
     pub const DETAIL_STATUS: u16 = 0x26;
     pub const APERTURE_RING: u16 = 0x30;
     pub const FOCUS_RING: u16 = 0x32;
@@ -491,9 +497,10 @@ impl Unit {
             let active = pins.active();
             let rings = Rings {
                 aperture: self.state.aperture_ring,
-                aperture_changed: self.state.aperture_ring_changed,
+                aperture_changed: self.state.aperture_ring_changed
+                    || (active && self.state.aperture_ring != 0),
                 zoom_step: self.state.zoom_step,
-                zoom_changed: self.state.zoom_ring_changed,
+                zoom_changed: self.state.zoom_ring_changed || (active && self.state.zoom_step != 0),
             };
             if active != self.state.pins.active() {
                 let epoch = self.state.epoch.wrapping_add(1);
@@ -563,7 +570,8 @@ impl Unit {
     }
     fn move_aperture(&mut self, now: u64, target: i32) {
         let axis = self.axis(false);
-        let target = target.clamp(axis.min as i32, axis.max as i32) as i16;
+        let widest = i32::from(self.widest_stop()).max(axis.min as i32);
+        let target = target.clamp(widest, axis.max as i32) as i16;
         let speed = axis.units_per_ms;
         self.state
             .aperture
@@ -573,11 +581,26 @@ impl Unit {
             format!("first aperture move -> {target}")
         });
     }
+    /// The widest iris stop at the present zoom step.
+    fn widest_stop(&self) -> u8 {
+        self.spec.widest_stop(self.state.zoom_step)
+    }
+    /// The ring value the body reads. A ring left wider than the lens opens at
+    /// this zoom step counts as the widest stop there; 0 stays A.
+    fn effective_ring(&self) -> u16 {
+        match self.state.aperture_ring {
+            0 => 0,
+            stop => stop.max(u16::from(self.widest_stop()) + 1),
+        }
+    }
     fn focus_position(&self, now: u64) -> i16 {
         self.state.focus.position(now, self.ticks_per_second)
     }
     fn aperture_position(&self, now: u64) -> i16 {
-        self.state.aperture.position(now, self.ticks_per_second)
+        self.state
+            .aperture
+            .position(now, self.ticks_per_second)
+            .max(i16::from(self.widest_stop()))
     }
     fn log_once(&mut self, event: u32, line: impl FnOnce() -> String) {
         if self.state.logged.insert(event) {
@@ -598,6 +621,28 @@ impl Unit {
             .iter()
             .find(|reply| reply.family == family)
             .map(|reply| reply.payload)
+    }
+    /// The zoom drive's position. A lens with one zoom step has no zoom travel
+    /// and stays at 0; no description gives the pulse count of a zoom step, so
+    /// a lens with more of them does not know it.
+    fn zoom_pulse(&mut self, payload: u16) -> Result<u16, String> {
+        if self.spec.zoom_steps() == 1 {
+            return Ok(0);
+        }
+        self.unmodeled(ZOOM_STATE, payload)
+    }
+    /// Refuse a request the lens does not model; discovery mode answers 0.
+    fn unmodeled(&mut self, family: u16, payload: u16) -> Result<u16, String> {
+        if !self.discovery {
+            return Err(format!(
+                "X-mount lens {} does not model request family {family:#05x} payload {payload:#06x}",
+                self.spec.name
+            ));
+        }
+        self.log_once(family as u32, || {
+            format!("discovery: request family {family:#05x} payload {payload:#06x} answered 0")
+        });
+        Ok(0)
     }
     fn respond(&mut self, family: u16, payload: u16, now: u64) -> Result<Option<u16>, String> {
         if family == 0 {
@@ -625,6 +670,14 @@ impl Unit {
                     ApertureStateLayout::StopByte => index << 8,
                 }
             }
+            // An X-Processor 4 body, which declares the other layout, is not
+            // known to send this request or to leave it out.
+            ZOOM_STATE
+                if payload & ZOOM_PULSE != 0
+                    && self.zoom_state == ZoomStateLayout::StepHighByte =>
+            {
+                self.zoom_pulse(payload)?
+            }
             ZOOM_STATE => {
                 self.state.zoom_ring_changed = false;
                 let step = u16::from(self.state.zoom_step);
@@ -649,7 +702,7 @@ impl Unit {
             DETAIL_STATUS => self.spec.link.detail_status,
             APERTURE_RING => {
                 self.state.aperture_ring_changed = false;
-                self.state.aperture_ring
+                self.effective_ring()
             }
             FOCUS_RING => self.spec.link.focus_ring,
             READ_CATALOG => self
@@ -729,21 +782,7 @@ impl Unit {
                 }
                 self.declared(f).unwrap()
             }
-            _ => {
-                if self.discovery {
-                    self.log_once(family as u32, || {
-                        format!(
-                            "discovery: request family {family:#05x} payload {payload:#06x} answered 0"
-                        )
-                    });
-                    0
-                } else {
-                    return Err(format!(
-                        "X-mount lens {} does not model request family {family:#05x} payload {payload:#06x}",
-                        self.spec.name
-                    ));
-                }
-            }
+            _ => self.unmodeled(family, payload)?,
         }))
     }
     fn deliver(&mut self, received: u32, ack: u32, now: u64) -> Result<(), String> {
@@ -1055,12 +1094,14 @@ pub enum ApertureStateLayout {
 /// aperture layout, it is the host's declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZoomStateLayout {
-    /// The step in the low byte, the signed fraction in the high byte.
-    /// X-Processor 5 and 4 bodies load the reply as a little-endian halfword,
-    /// and their zoom getter takes the step from reply +4 and the fraction
-    /// from +5.
+    /// The step in the low byte, the signed fraction in the high byte. The
+    /// X-Processor 4 connector declares it; no X-Processor 4 decoder of the
+    /// reply has been read.
     StepLowByte,
-    /// The step in the high byte, the fraction in the low byte. The X-E2S 1.11
+    /// The step in the high byte, the fraction in the low byte. X-Processor 5
+    /// bodies split the reply that way before their zoom getter reads it:
+    /// X-S20 3.30 0x013ea770 passes on bits 8 to 14, then the low byte, and
+    /// bit 15 as an error. The X-E2S 1.11
     /// keeps zoom step 0 when the step is in the low byte and takes the
     /// step from the high byte (with an XF16-80mm, step 15 gives its 120 mm
     /// equivalent focal length).
@@ -1197,7 +1238,9 @@ impl Port {
         }
         Ok(())
     }
-    /// The ring stop: 0 is A, 1 and above one third stop from the widest.
+    /// The ring's own stop: 0 is A, 1 and above one third stop from the widest.
+    /// The body reads the widest stop of the zoom step instead when that is
+    /// smaller.
     pub fn aperture_ring(&self) -> u16 {
         self.0.lock().unwrap().state.aperture_ring
     }
@@ -1218,8 +1261,10 @@ impl Port {
             ));
         }
         if unit.state.zoom_step != step {
+            let ring = unit.effective_ring();
             unit.state.zoom_step = step;
             unit.state.zoom_ring_changed = true;
+            unit.state.aperture_ring_changed |= unit.effective_ring() != ring;
         }
         Ok(())
     }
@@ -1455,6 +1500,9 @@ impl fujimod_emulator_devices::capability::LensApertureRing for Port {
     }
     fn set_aperture_ring(&mut self, f_tenths: u16) -> Result<(), String> {
         Port::set_aperture_ring(self, f_tenths)
+    }
+    fn aperture_ring_stops(&self) -> Option<Vec<u16>> {
+        Some(Port::aperture_ring_stops(self))
     }
 }
 

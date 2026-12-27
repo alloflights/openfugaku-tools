@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 const CBAR: u32 = 0x2000_0000;
 const ENCODER: u32 = 0x3000_0000;
-const MEMORY_TYPE: u32 = 0x3000_1000;
+const DESTINATION_HIGH: u32 = 0x3000_1000;
 const BUS_LIMIT: u64 = 0x4000_0000;
 const CODE: usize = 0x1000;
 const RESULT: usize = 0x2000;
@@ -23,7 +23,7 @@ fn input(bus_limit: Option<u64>) -> Value {
     let mut value = json!({"ram_size": 0x10000, "cores": 1, "discovery": false, "cbar": CBAR,
         "initial_registers": [[["Pc", CODE]]],
         "jpeg_encoder": {"base": ENCODER, "irq": 135, "run_ticks": 8,
-            "memory_type": MEMORY_TYPE}});
+            "destination_high": DESTINATION_HIGH}});
     if let Some(limit) = bus_limit {
         value["bus_dram_limit"] = limit.into();
     }
@@ -125,7 +125,7 @@ fn encoder_run(definition: Value) {
     // The encoder's windows inside the range are its registers for the
     // processor, which just ran it through them; the bus masters reach DRAM
     // under them.
-    for address in [ENCODER, ENCODER + 0xffc, MEMORY_TYPE] {
+    for address in [ENCODER, ENCODER + 0xffc, DESTINATION_HIGH] {
         board.write(address as usize, &[0xa5; 4]).unwrap();
         let mut word = [0; 4];
         board.read(address as usize, &mut word).unwrap();
@@ -173,5 +173,93 @@ fn a_bus_limit_must_be_page_aligned_and_above_the_dram_size() {
     for limit in [0x10000, 0x8000, BUS_LIMIT + 4] {
         let error = session(input(Some(limit))).err().unwrap();
         assert!(error.contains("XP4 bus DRAM limit"), "{limit:#x}: {error}");
+    }
+}
+
+#[test]
+fn cortex_a7_supersection_accesses_40_bit_dram_above_4gib_alongside_bus_dram() {
+    const HIGH_PA: u64 = 0x1_6b00_0000;
+    const HIGH_VA: u32 = 0xe700_0000;
+    const L1_TABLE: usize = 0x4000;
+
+    let mut base = json!({
+        "ram_size": 0x10000,
+        "bus_dram_limit": 0x1_0000_0000u64,
+        "memory_regions": [
+            {"base": HIGH_PA, "size": 0x4000, "permissions": 7}
+        ],
+        "cores": 1,
+        "discovery": false,
+        "cbar": CBAR,
+        "initial_registers": [[["Pc", CODE]]],
+        "jpeg_encoder": {"base": ENCODER, "irq": 135, "run_ticks": 8,
+            "destination_high": DESTINATION_HIGH}
+    });
+    for definition in backends(base.take()) {
+        let board = session(definition).unwrap();
+
+        // Bus DRAM at SOURCE and 40-bit DRAM at HIGH_PA stay completely distinct.
+        board
+            .write(SOURCE as usize, &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+        board
+            .0
+            .borrow()
+            .board
+            .write_physical(HIGH_PA + 0x100, &[0x55, 0x66, 0x77, 0x88])
+            .unwrap();
+        let mut low = [0u8; 4];
+        board.read(SOURCE as usize, &mut low).unwrap();
+        assert_eq!(low, [0x11, 0x22, 0x33, 0x44]);
+
+        // Identity-map VA 0..1 MiB and map VA 0xe700_0000..0xe800_0000 -> PA 0x1_6b00_0000
+        // via 16 MiB ARMv7-A short-descriptor supersections (PA[35:32]=1 in bits 23:20).
+        board
+            .write(L1_TABLE, &(0x0000_0c02u32).to_le_bytes())
+            .unwrap();
+        let supersection = 0x6b00_0000u32 | (1 << 20) | (1 << 18) | (3 << 10) | 2;
+        for index in 0..16usize {
+            let entry = L1_TABLE + ((HIGH_VA as usize >> 20) + index) * 4;
+            board.write(entry, &supersection.to_le_bytes()).unwrap();
+        }
+
+        // Enable MMU via TTBR0/DACR/SCTLR, read HIGH_PA+0x100 through HIGH_VA+0x100,
+        // write a new value to HIGH_VA+0x104, and store the read value at RESULT.
+        let program: [u32; 12] = [
+            0xee02_4f10, // MCR p15, 0, r4, c2, c0, 0  (TTBR0 = 0x4000)
+            0xee03_5f10, // MCR p15, 0, r5, c3, c0, 0  (DACR = 0xffffffff)
+            0xee11_6f10, // MRC p15, 0, r6, c1, c0, 0  (SCTLR)
+            0xe386_6001, // ORR r6, r6, #1             (SCTLR.M = 1)
+            0xe386_6502, // ORR r6, r6, #0x00800000    (SCTLR.XP = 1)
+            0xee01_6f10, // MCR p15, 0, r6, c1, c0, 0  (SCTLR)
+            0xf57f_f06f, // ISB
+            0xe590_2100, // LDR r2, [r0, #0x100]       (read from PA 0x1_6b00_0100)
+            0xe580_7104, // STR r7, [r0, #0x104]       (write to PA 0x1_6b00_0104)
+            0xe583_2000, // STR r2, [r3]               (store read value at RESULT)
+            0xeaff_fffe, // B .
+            0xe320_f000, // NOP
+        ];
+        load(
+            &board,
+            &program,
+            &[
+                (0, HIGH_VA),
+                (3, RESULT as u32),
+                (4, L1_TABLE as u32),
+                (5, 0xffff_ffff),
+                (7, 0xdead_beef),
+            ],
+        );
+        board.run_board(64, 10).unwrap();
+        assert_eq!(board.failure(), None);
+        assert_eq!(board.word(RESULT), 0x8877_6655);
+        let mut high = [0u8; 4];
+        board
+            .0
+            .borrow()
+            .board
+            .read_physical(HIGH_PA + 0x104, &mut high)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(high), 0xdead_beef);
     }
 }

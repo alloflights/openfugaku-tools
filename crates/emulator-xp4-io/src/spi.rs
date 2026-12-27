@@ -65,6 +65,10 @@ pub trait Input: Send {
     fn supply_is_off(&self) -> bool {
         false
     }
+    /// The words the connected supply retains while off, in its declared order.
+    fn retained_words(&self) -> Option<Vec<u16>> {
+        None
+    }
     /// A part whose external input moves a mounted lens's aperture ring.
     fn lens_aperture_ring(
         &self,
@@ -85,6 +89,22 @@ pub trait Input: Send {
     fn lens_zoom_ring_mut(
         &mut self,
     ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensZoomRing + 'static)> {
+        None
+    }
+    /// A mount that lets the host remove and fit a lens while running.
+    fn lens_mount(
+        &self,
+    ) -> Option<&(dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        None
+    }
+    fn lens_mount_mut(
+        &mut self,
+    ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        None
+    }
+    /// Snapshot the 16-byte battery-backed profile header (power registers 48..=55),
+    /// if this SPI peer holds one.
+    fn retained_profile_header(&self) -> Option<[u8; 16]> {
         None
     }
 }
@@ -208,6 +228,9 @@ impl Spi {
     pub fn set_input(&mut self, register: u8, value: u16) -> Result<bool, String> {
         self.input.set_input(register, value)
     }
+    pub fn retained_profile_header(&self) -> Option<[u8; 16]> {
+        self.input.retained_profile_header()
+    }
     pub fn new(base: u64, input: Box<dyn Input>) -> Self {
         Self {
             base,
@@ -307,6 +330,9 @@ impl Spi {
     }
     pub fn supply_is_off(&self) -> bool {
         self.input.supply_is_off()
+    }
+    pub fn retained_words(&self) -> Option<Vec<u16>> {
+        self.input.retained_words()
     }
     /// Check that the DMA and controller still describe the same word.
     pub fn dma_verify(&self, start: u64, end: u64, progress: DmaProgress) -> Result<(), String> {
@@ -676,6 +702,16 @@ impl Device for Spi {
         &mut self,
     ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensZoomRing + 'static)> {
         self.input.lens_zoom_ring_mut()
+    }
+    fn lens_mount(
+        &self,
+    ) -> Option<&(dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        self.input.lens_mount()
+    }
+    fn lens_mount_mut(
+        &mut self,
+    ) -> Option<&mut (dyn fujimod_emulator_devices::capability::LensMount + 'static)> {
+        self.input.lens_mount_mut()
     }
     fn projected_value_until(
         &self,

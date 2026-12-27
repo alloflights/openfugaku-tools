@@ -225,6 +225,13 @@ impl Session {
                             input.admit_sample(*address, *sample)
                         })?;
                 }
+                Signal::Gravity { node, milli_g } => {
+                    if milli_g.iter().any(|v| !(-2000..=2000).contains(v)) {
+                        return Err("gravity input exceeds ±2000 milli-g".into());
+                    }
+                    self.board
+                        .inspect_capability::<dyn GravityInput, _>(self.node(node)?, |_| Ok(()))?;
+                }
                 Signal::SerialStatus {
                     node,
                     route,
@@ -281,6 +288,13 @@ impl Session {
                         self.node(node)?,
                         |input, cx| input.set_sample(cx, *address, *sample),
                     )?;
+                }
+                Signal::Gravity { node, milli_g } => {
+                    let gravity = milli_g.map(|v| f64::from(v) / 1000.0);
+                    self.board
+                        .edit_capability::<dyn GravityInput, _>(self.node(node)?, |sensor| {
+                            sensor.set_gravity_g(gravity)
+                        })?;
                 }
                 Signal::SerialStatus {
                     node,
@@ -404,6 +418,39 @@ impl Session {
                 .as_ref()
                 .and_then(|cycle| cycle.switch_on_position(&input.id))
                 .map(str::to_owned);
+            // Narrow an aperture ring's stops to those the mounted lens actually has.
+            if let Some(positions) = &mut input.positions
+                && let Some(circuit) = panel
+                    .spec()
+                    .circuits
+                    .iter()
+                    .find(|c| c.controls.len() == 1 && c.controls[0] == input.id)
+                && let Some(node_name) = circuit.cases.iter().find_map(|case| {
+                    case.signals.iter().find_map(|signal| match signal {
+                        Signal::LensApertureRing { node, .. } => Some(node.as_str()),
+                        _ => None,
+                    })
+                })
+                && let Ok(node_id) = self.node(node_name)
+                && let Ok(Some(stops)) = self
+                    .board
+                    .inspect_capability::<dyn LensApertureRing, _>(node_id, |ring| {
+                        Ok(ring.aperture_ring_stops())
+                    })
+            {
+                let allowed: std::collections::BTreeSet<&str> = circuit
+                    .cases
+                    .iter()
+                    .filter_map(|case| {
+                        let value = case.signals.iter().find_map(|signal| match signal {
+                            Signal::LensApertureRing { value, .. } => Some(*value),
+                            _ => None,
+                        })?;
+                        (value == 0 || stops.contains(&value)).then_some(case.positions[0].as_str())
+                    })
+                    .collect();
+                positions.retain(|choice| allowed.contains(choice.id.as_str()));
+            }
         }
         Ok(ControlState {
             inputs,

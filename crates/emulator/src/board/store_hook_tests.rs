@@ -104,7 +104,7 @@ fn run_watching(quantum: usize, watched: &[u64]) -> (u64, u32, u64, Vec<(u64, u6
     board
         .write_physical(0x11000, &words(&[0x11223344]))
         .unwrap();
-    board.watch_pcs(watched).unwrap();
+    board.watch_pcs(watched, WatchEntries::First).unwrap();
     board.run_until(40, quantum).unwrap();
     let status = scalar(board.cpu(0).unwrap(), arm32(2)).unwrap();
     let mut word = [0; 4];

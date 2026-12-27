@@ -788,8 +788,16 @@ impl FirmwareRestart {
         if power_off.alarm.seconds.is_empty() {
             return fail("alarm seconds registers are required");
         }
-        if power_off.wake_configuration.is_some() {
-            return fail("a wake-deadline restart carries no alarm-wake configuration");
+        if let Some(wake) = &power_off.wake_configuration {
+            if m.transport.is_none() {
+                return fail("a configured alarm wake is checked only before a request");
+            }
+            if power_off.boot_flag.is_some() {
+                return fail("a configured alarm wake sets no boot flag");
+            }
+            if wake.pointer == 0 || wake.alarm_wake == 0 || wake.keys.is_empty() {
+                return fail("a configured alarm wake names its pointer, routine and keys");
+            }
         }
         if let Some(flag) = &power_off.boot_flag {
             if m.transport.is_none() {

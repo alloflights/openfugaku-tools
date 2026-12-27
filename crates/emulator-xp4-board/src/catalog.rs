@@ -399,6 +399,12 @@ impl Catalog {
         if let Some(bus) = self.firmware["dram_address_space"]["bus_limit_bytes"].as_u64() {
             out.insert("bus_dram_limit".into(), json!(bus));
         }
+        if let Some(regions) = self.firmware["dram_address_space"]["high_regions"]
+            .as_array()
+            .filter(|regions| !regions.is_empty())
+        {
+            out.insert("dram_high_regions".into(), json!(regions));
+        }
         let mut labels = self.firmware["installation"]["entry_labels"]
             .as_object()
             .into_iter()
@@ -522,7 +528,26 @@ impl Catalog {
                 continue;
             }
             let high = crate::spi_selection::fixed_spi_level(pin)?;
-            if let Some(link) = pin.get("stabilizer_link") {
+            if let Some(driver) = pin.get("motor_driver") {
+                if pin.get("power_registers").is_some()
+                    || pin.get("power_checksum_registers").is_some()
+                    || pin.get("stabilizer_link").is_some()
+                {
+                    return Err("XP4 SPI port selects a motor driver with another peer".into());
+                }
+                let mut peer = driver
+                    .as_object()
+                    .ok_or("invalid XP4 motor driver")?
+                    .clone();
+                peer.remove("basis");
+                peer.insert("base".into(), json!(block.base()));
+                peer.insert("idle".into(), json!(high));
+                let drivers = out.entry("motor_drivers").or_insert_with(|| json!([]));
+                drivers
+                    .as_array_mut()
+                    .ok_or("invalid XP4 motor driver list")?
+                    .push(Value::Object(peer));
+            } else if let Some(link) = pin.get("stabilizer_link") {
                 if pin.get("power_registers").is_some()
                     || pin.get("power_checksum_registers").is_some()
                 {
@@ -558,6 +583,9 @@ impl Catalog {
                         power["rtc_ticks_per_second"]
                     ]),
                 );
+                if let Some(power_switch) = power.get("power_switch") {
+                    out.insert("power_switch".into(), power_switch.clone());
+                }
             } else if let Some(power) = pin.get("power_checksum_registers") {
                 let cs = &power["chip_select"];
                 let writes: Vec<Value> = power["disable_writes"]
@@ -770,18 +798,24 @@ impl Catalog {
         if timing.is_object() {
             let hz = cpu_tick()
                 .ok_or("XP4 sensor frame timing needs the processor's cpu-tick frequency")?;
-            out.insert(
-                "imaging_frame_timing".into(),
-                json!({"readout": timing["readout"], "shutter_register": timing["shutter_register"],
-                "clock_hz": timing["clock_hz"], "ticks_per_second": hz}),
-            );
+            let mut fields = json!({"readout": timing["readout"],
+                "shutter_register": timing["shutter_register"],
+                "clock_hz": timing["clock_hz"], "ticks_per_second": hz});
+            let sync = &timing["display_sync"];
+            if sync.is_object() {
+                let display = self.block(sync["display"].as_str().unwrap_or_default())?;
+                fields["display_sync"] = json!({"lines": sync["lines"],
+                    "display": display.base(), "frame_ticks": sync["frame_ticks"]});
+            }
+            out.insert("imaging_frame_timing".into(), fields);
         }
         let video = &board["xp4_video"];
         if video.is_object() {
             let mut unit = json!({"base": video["base"], "irq": video["irq"],
                 "ticks": video["ticks"], "queues": video["queues"],
                 "go_state_change": true, "stop_state_change": true});
-            // Stand-in pictures: a 3840 x 2160 level 5.1 H.264 stream, or fixed H.265 NAL units.
+            // Stand-in pictures: a level 5.1 H.264 stream at each frame's size (3840 x 2160 when a
+            // frame gives none), or fixed H.265 NAL units.
             match video["encoder"].as_str() {
                 Some("h264") => unit["h264"] = json!({"width": 3840, "height": 2160, "level": 51}),
                 Some("h265") => unit["h265"] = json!(true),
@@ -790,7 +824,9 @@ impl Catalog {
             out.insert("mali_v61".into(), unit);
         }
         if let Some(dials) = board["countdown_dials"]["dials"].as_array() {
-            out.insert("countdown_dials".into(), json!(dials.iter().map(|d| json!({"name": d["control"],
+            out.insert("countdown_dials".into(), json!(dials.iter().map(|d| json!({
+                "name": d["control"],
+                "node": format!("countdown-dial-{}", d["control"].as_str().unwrap_or_default()),
                 "channel": d["channel"], "phase_ticks": d["phase_ticks"], "rest_phase": d["rest_phase"],
                 "increase_counts_down": d["increase_counts_down"].as_bool().unwrap_or(false)}))
                 .collect::<Vec<_>>()));
@@ -902,7 +938,35 @@ impl Catalog {
         if !commands.is_empty() {
             out.insert("bank_command_registers".into(), json!(commands));
         }
-        out.insert("register_banks".into(), json!(self.register_storage()?));
+        let mut power_holds = Vec::new();
+        for block in self.with_device("power_hold") {
+            if block.size() != 4 || !block.base().is_multiple_of(4) {
+                return Err(format!(
+                    "power hold {} requires one aligned word",
+                    block.id()
+                ));
+            }
+            power_holds.push(block.base());
+        }
+        if power_holds.len() > 1 {
+            return Err("at most one power hold register is supported".into());
+        }
+        if let Some(address) = power_holds.first().copied() {
+            out.insert("power_hold_register".into(), json!(address));
+        }
+        let mut banks = self.register_storage()?;
+        if let Some(base) = out.get("live_color").and_then(Value::as_u64) {
+            let (lo, hi) = (base, base + crate::live_color::SIZE);
+            banks = banks
+                .into_iter()
+                .flat_map(|(a, b)| {
+                    [(a, b.min(lo)), (a.max(hi), b)]
+                        .into_iter()
+                        .filter(|&(x, y)| x < y)
+                })
+                .collect();
+        }
+        out.insert("register_banks".into(), json!(banks));
         Ok(())
     }
 
@@ -1005,6 +1069,17 @@ impl Catalog {
             })
             .collect::<Result<Vec<_>, String>>()?;
         out.insert("movdc".into(), json!(movdc));
+        // The body's live-view color unit page (opt-in), which the register storage then
+        // leaves to it (see `register_storage_fields`).
+        if let Some(live) = frames.get("live_color").filter(|v| v.is_object()) {
+            let base = live["base"]
+                .as_u64()
+                .ok_or("the live-view color unit needs a base")?;
+            out.insert("live_color".into(), json!(base));
+        }
+        if frames.get("movie_packed10").is_some_and(Value::is_object) {
+            out.insert("movdc_packed10".into(), json!(true));
+        }
         // The PHY's reset registers are read from a body, so a body that
         // declares none (the X-T4 2.12) runs without the PHY, as before.
         let input = &self.board["usb_phy_input"];
@@ -1082,7 +1157,7 @@ impl Catalog {
             .into_iter()
             .find(|b| !b.id().contains("decoder"))
             .ok_or("XP4 requires a declared JPEG encoder block")?;
-        let memory_type = self.block(
+        let destination_high = self.block(
             jpeg.field("memory_type_block_id")?
                 .as_str()
                 .unwrap_or_default(),
@@ -1090,7 +1165,7 @@ impl Catalog {
         out.insert(
             "jpeg_encoder".into(),
             json!({"base": jpeg.base(), "irq": jpeg.interrupt(None),
-            "run_ticks": jpeg.number("run_ticks")?, "memory_type": memory_type.base()}),
+            "run_ticks": jpeg.number("run_ticks")?, "destination_high": destination_high.base()}),
         );
         // Playback decodes card JPEGs on the decoder beside the encoder.
         if let Some(decoder) = self
@@ -1118,6 +1193,7 @@ impl Catalog {
                 "still_statistics_cell_samples",
                 "sensor_exposure",
                 "optical_black_level",
+                "cfa",
             ] {
                 if !declared[key].is_null() {
                     scene[key] = declared[key].clone();
@@ -1136,6 +1212,9 @@ impl Catalog {
                     if declared["file_site"].is_array() {
                         row["file_raw_site"] = declared["file_site"].clone();
                     }
+                    if !declared["cfa"].is_null() {
+                        row["file_raw_cfa"] = declared["cfa"].clone();
+                    }
                     for flag in [
                         "raw_from_sensor",
                         "firmware_color",
@@ -1151,9 +1230,11 @@ impl Catalog {
                         row[flag] = json!(true);
                     }
                 }
-                if develop && engine.as_str() == Some("resz") {
+                if engine.as_str() == Some("resz") {
                     row["compute"] = json!(true);
-                    row["lens_distortion"] = json!(true);
+                    if develop {
+                        row["lens_distortion"] = json!(true);
+                    }
                 }
                 Ok(row)
             })
@@ -1396,11 +1477,23 @@ pub fn definition(
     labels.sort_unstable();
     labels.dedup();
     fields.insert("labels".into(), json!(labels));
-    let regions: Vec<Value> = fields
+    let mut regions: Vec<Value> = fields
         .remove("boot_sram")
         .into_iter()
         .map(|sram| json!({"base": sram[0], "size": sram[1], "permissions": 7}))
         .collect();
+    if let Some(high_regions) = fields
+        .remove("dram_high_regions")
+        .and_then(|value| value.as_array().cloned())
+    {
+        for region in high_regions {
+            regions.push(json!({
+                "base": region["base"],
+                "size": region["size"],
+                "permissions": 7
+            }));
+        }
+    }
     fields.insert("memory_regions".into(), json!(regions));
     if registers.len() != fields["cores"].as_u64().unwrap_or(0) as usize {
         return Err("XP4 reset registers must name every processor".into());
@@ -1431,18 +1524,11 @@ mod tests {
 
     /// Full-boot XP4 configurations that cannot build a board yet, and why.
     /// Each must still fail, so a fix also removes its entry here.
-    const INCOMPLETE: [(&str, &str); 2] = [
-        (
-            "x100v-301-handoff",
-            "XP4 SPI controller and explicit MISO input must be selected together",
-        ),
-        // The X-Pro3 2.00 discovery run: its ADC's external inputs are not
-        // located yet.
-        (
-            "xpro3-200",
-            "XP4 ADC controller requires its explicit external inputs",
-        ),
-    ];
+    // The X-Pro3 2.00 discovery run lacks external ADC inputs.
+    const INCOMPLETE: [(&str, &str); 1] = [(
+        "xpro3-200",
+        "XP4 ADC controller requires its explicit external inputs",
+    )];
 
     /// Every bundled full-boot run configuration of an XP4 body, except
     /// the incomplete ones, which are checked to fail as recorded.
@@ -1467,6 +1553,32 @@ mod tests {
         }
         assert!(configurations.iter().any(|(id, _)| *id == "xt4-212"));
         configurations
+    }
+
+    /// SPI3 is a fixed-low startup input. SPI2 carries the leaf-shutter driver
+    /// instead of one, and neither controller may lose its input.
+    #[test]
+    fn x100v_handoff_requires_its_spi2_and_spi3_inputs() {
+        let resolved = ResolvedConfiguration::bundled("x100v-301-handoff").unwrap();
+        let catalog = Catalog::new(&resolved).unwrap();
+        let fields = catalog.body_fields().unwrap();
+        let pins = fields["spi_inputs"].as_array().unwrap();
+        assert!(pins.contains(&json!([0xfff3_5000u64, false])));
+        assert!(!pins.iter().any(|pin| pin[0] == json!(0xfff3_4000u64)));
+        let drivers = fields["motor_drivers"].as_array().unwrap();
+        assert!(drivers.iter().any(|d| d["base"] == json!(0xfff3_4000u64)));
+        for port in ["2", "3"] {
+            let mut missing = Catalog::new(&resolved).unwrap();
+            missing.board["spi_inputs"]
+                .as_object_mut()
+                .unwrap()
+                .remove(port);
+            assert_eq!(
+                missing.body_fields().unwrap_err(),
+                "XP4 SPI controller and explicit MISO input must be selected together",
+                "SPI{port}"
+            );
+        }
     }
 
     #[test]
@@ -1749,38 +1861,19 @@ mod tests {
     }
 
     #[test]
-    fn gfx_selected_mask_word_uses_only_selected_profile() {
+    fn gfx_dotlcd_windows_are_not_duplicated_by_register_blocks() {
         let resolved = ResolvedConfiguration::bundled("gfx100s-213-cpu-entry").unwrap();
         let catalog = Catalog::new(&resolved).unwrap();
         let blocks = catalog.register_blocks().unwrap();
-        let expected = [0xfff3_00a0u64, 0xfff3_10a0];
-        let mut words: Vec<_> = blocks
-            .iter()
-            .filter(|b| expected.contains(&b["base"].as_u64().unwrap()))
-            .collect();
-        words.sort_by_key(|word| word["base"].as_u64().unwrap());
-        assert_eq!(
-            words
-                .iter()
-                .map(|word| word["base"].as_u64().unwrap())
-                .collect::<Vec<_>>(),
-            expected
-        );
-        for word in &words {
-            assert_eq!(word["size"], 4);
-            assert_eq!(word["idle"], json!([]));
-            assert_eq!(word["fixed"], json!([]));
-            assert_eq!(word["commands"], json!([]));
-            assert!(word["job"].is_null() && word["frames"].is_null());
-        }
-        let other = xt3().register_blocks().unwrap();
+        let dotlcd_words = [0xfff3_00a0u64, 0xfff3_10a0];
         assert!(
-            !other
+            !blocks
                 .iter()
-                .any(|b| expected.contains(&b["base"].as_u64().unwrap()))
+                .any(|b| dotlcd_words.contains(&b["base"].as_u64().unwrap())),
+            "xp4_dotlcd owns 0xfff300a0 and 0xfff310a0; register_blocks must not overlap"
         );
         let fallback = catalog.register_storage().unwrap();
-        for address in expected {
+        for address in dotlcd_words {
             assert!(
                 !fallback
                     .iter()
@@ -1898,10 +1991,12 @@ mod tests {
         assert_eq!(
             fields["countdown_dials"],
             json!([
-                {"name": "rear_command_dial", "channel": 2, "phase_ticks": 54000,
-                    "rest_phase": 0, "increase_counts_down": false},
-                {"name": "front_command_dial", "channel": 4, "phase_ticks": 54000,
-                    "rest_phase": 0, "increase_counts_down": true},
+                {"name": "rear_command_dial", "node": "countdown-dial-rear_command_dial",
+                    "channel": 2, "phase_ticks": 54000, "rest_phase": 0,
+                    "increase_counts_down": false},
+                {"name": "front_command_dial", "node": "countdown-dial-front_command_dial",
+                    "channel": 4, "phase_ticks": 54000, "rest_phase": 0,
+                    "increase_counts_down": true},
             ])
         );
     }
@@ -1962,7 +2057,7 @@ mod tests {
     }
 
     /// The X-T4 declares the frame timing of its movie recording readout
-    /// (sensor register 0x01 = 0): the timing generator's lines, in clocks of
+    /// (sensor register 0x01 = 0), the X100V of its movie readout (5): the timing generator's lines, in clocks of
     /// 72 MHz, outside the still read-out (shutter line in 0x18 / 0x19).
     #[test]
     fn xp4_sensor_frame_timing_reaches_the_board() {
@@ -1971,17 +2066,24 @@ mod tests {
         assert_eq!(
             fields["imaging_frame_timing"],
             json!({"readout": 0, "shutter_register": 0x18, "clock_hz": 72000000,
-                "ticks_per_second": 54000000})
+                "ticks_per_second": 54000000, "display_sync": {"lines": 65500,
+                "display": 0xfffa9000_u64, "frame_ticks": 900900}})
         );
+        // The X100V times its FHD movie readout (register 0x01 = 5) the same way.
+        let x100v = ResolvedConfiguration::bundled("x100v-301-handoff").unwrap();
+        let fields = Catalog::new(&x100v).unwrap().body_fields().unwrap();
+        assert_eq!(fields["imaging_frame_timing"]["readout"], 5);
+        assert_eq!(fields["imaging_frame_timing"]["clock_hz"], 72000000);
         let xt3 = ResolvedConfiguration::bundled("xt3-511").unwrap();
         let fields = Catalog::new(&xt3).unwrap().body_fields().unwrap();
         assert!(fields.get("imaging_frame_timing").is_none());
     }
 
-    /// The X-T4 declares its video unit (page 0xffe00000, line 138, queues at
-    /// VPU address 0x10079000, H.264 stand-in pictures); no other XP4 body does.
+    /// The X-T4 and X100V declare their video unit (page 0xffe00000, line 138,
+    /// queues at VPU address 0x10079000, H.264 stand-in pictures); no other XP4
+    /// body does. Only the X100V lets its outputs write the packed 10-bit movie format.
     #[test]
-    fn xt4_declares_its_video_unit_and_no_other_body_does() {
+    fn xt4_and_x100v_declare_their_video_unit_and_no_other_body_does() {
         let xt4 = ResolvedConfiguration::bundled("xt4-212").unwrap();
         let fields = Catalog::new(&xt4).unwrap().body_fields().unwrap();
         assert_eq!(
@@ -1990,9 +2092,22 @@ mod tests {
                 "h264": {"width": 3840, "height": 2160, "level": 51},
                 "go_state_change": true, "stop_state_change": true})
         );
+        let x100v = ResolvedConfiguration::bundled("x100v-301-handoff").unwrap();
+        let x100v = Catalog::new(&x100v).unwrap();
+        let mut x100v_fields = x100v.processor_fields().unwrap();
+        x100v_fields.extend(x100v.body_fields().unwrap());
+        assert_eq!(x100v_fields["mali_v61"], fields["mali_v61"]);
+        assert_eq!(x100v_fields["movdc_packed10"], true);
         for (id, resolved) in xp4_configurations() {
-            if id != "xt4-212" {
-                let fields = Catalog::new(&resolved).unwrap().body_fields().unwrap();
+            let catalog = Catalog::new(&resolved).unwrap();
+            let packed10 = catalog
+                .processor_fields()
+                .unwrap()
+                .get("movdc_packed10")
+                .cloned();
+            assert_eq!(packed10.is_some(), id == "x100v-301-handoff", "{id}");
+            if !matches!(id, "xt4-212" | "x100v-301-handoff") {
+                let fields = catalog.body_fields().unwrap();
                 assert!(fields.get("mali_v61").is_none(), "{id}");
             }
         }
@@ -2070,6 +2185,136 @@ mod tests {
             let fields = Catalog::new(&resolved).unwrap().body_fields().unwrap();
             assert!(!fields.contains_key("imaging_readout_hold"), "{id}");
         }
+    }
+
+    /// The X100V declares its live-view color page, which the register storage
+    /// then leaves to it; bodies that declare none keep it as storage.
+    #[test]
+    fn x100v_live_view_color_page_leaves_register_storage() {
+        let x100v =
+            Catalog::new(&ResolvedConfiguration::bundled("x100v-301-handoff").unwrap()).unwrap();
+        let fields = x100v.processor_fields().unwrap();
+        assert_eq!(fields["live_color"], 0xfff6_8000u64);
+        let banks: Vec<(u64, u64)> =
+            serde_json::from_value(fields["register_banks"].clone()).unwrap();
+        assert!(
+            banks
+                .iter()
+                .all(|&(lo, hi)| hi <= 0xfff6_8000 || 0xfff6_9000 <= lo)
+        );
+        assert!(banks.contains(&(0xfff6_0000, 0xfff6_8000)));
+        let xt3 = xt3().processor_fields().unwrap();
+        assert!(xt3.get("live_color").is_none());
+        let banks: Vec<(u64, u64)> = serde_json::from_value(xt3["register_banks"].clone()).unwrap();
+        assert!(
+            banks
+                .iter()
+                .any(|&(lo, hi)| lo <= 0xfff6_8000 && 0xfff6_9000 <= hi)
+        );
+    }
+
+    /// X100V 3.01 takes a picture onto its card: the slot's card on SD host 0 (card-detect pad
+    /// 10.4 low), the shutter pads 0.0 / 0.1 on the GIC lines 3.01 enables (167 / 168), the
+    /// shutter sound's storage DMA channel 7, and a still read-out selected by its frame length.
+    #[test]
+    fn x100v_declares_its_card_shutter_and_still_read_out() {
+        let x100v =
+            Catalog::new(&ResolvedConfiguration::bundled("x100v-301-handoff").unwrap()).unwrap();
+        let mut fields = x100v.processor_fields().unwrap();
+        fields.extend(x100v.body_fields().unwrap());
+        let hosts = fields["sd_hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["options"]["base"], 0xfffc_4000u64);
+        assert_eq!(hosts[0]["card_absent"], false);
+        let levels = x100v.board["gpio_input"]["levels"][10].as_u64().unwrap();
+        assert_eq!(levels >> 4 & 1, 0, "card-detect pad 10.4 rests low");
+        for (pin, line) in [(0, 167), (1, 168)] {
+            assert!(
+                fields["gpio_interrupts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["port"] == 0
+                        && r["pin"] == pin
+                        && r["line"] == line
+                        && r["active_high"] == false),
+                "S{} pad 0.{pin} routes to GIC {line}",
+                pin + 1
+            );
+        }
+        assert!(
+            fields["storage_dma_audio"]["channels"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(7))
+        );
+        let law: crate::definition::SensorExposure =
+            serde_json::from_value(x100v.board["xp4_still_develop"]["sensor_exposure"].clone())
+                .unwrap();
+        assert_eq!(law.still_frame_length, Some((2, 4458)));
+        assert!(xt3().board["xp4_still_develop"]["sensor_exposure"].is_null());
+    }
+
+    /// The 26 MP X-Trans CMOS 4 bodies share one sensor: every declared still
+    /// develop has the same frame margins, levels and exposure registers, and
+    /// every declared frame timing the same shutter register and clock. They
+    /// differ only in what was measured per body: the still trigger and gain,
+    /// and which readout follows the timing generator.
+    #[test]
+    fn x_trans_4_bodies_share_their_sensor_facts() {
+        let board = |id: &str| {
+            Catalog::new(&ResolvedConfiguration::bundled(id).unwrap())
+                .unwrap()
+                .board
+        };
+        let shared = |id: &str| {
+            let mut develop = board(id)["xp4_still_develop"].clone();
+            develop.as_object_mut().unwrap().remove("basis");
+            let exposure = develop["sensor_exposure"].as_object_mut().unwrap();
+            for own in ["basis", "still_permille", "still_frame_length"] {
+                exposure.remove(own);
+            }
+            develop
+        };
+        assert_eq!(shared("xt4-212"), shared("x100v-301-handoff"));
+        for (id, readout) in [("xt4-212", 0), ("xs10-311", 17), ("x100v-301-handoff", 5)] {
+            let timing = &board(id)["xp4_sensor_frame_timing"];
+            assert_eq!(timing["shutter_register"], 0x18, "{id}");
+            assert_eq!(timing["clock_hz"], 72_000_000, "{id}");
+            assert_eq!(timing["readout"], readout, "{id}");
+        }
+    }
+
+    /// The X100V power switch drops a supply whose profile words come back through
+    /// the loader handoff, so settings survive OFF/ON.
+    #[test]
+    fn x100v_power_supply_retains_profile_words_for_the_loader() {
+        let resolved = ResolvedConfiguration::bundled("x100v-301-handoff").unwrap();
+        let body = &resolved.reference.body;
+        let supply = body.power_supply.as_ref().unwrap();
+        let hold = supply.serial_hold.as_ref().unwrap();
+        assert_eq!(
+            (hold.controller.as_str(), hold.register, hold.off_value),
+            ("spi1", 18, 0x10ff)
+        );
+        assert_eq!(hold.retained_registers, (48..=55).collect::<Vec<u8>>());
+        assert_eq!(hold.loader_offset, Some(0x148));
+        assert_eq!(supply.switch.as_ref().unwrap().control, "power_switch");
+        assert_eq!(body.durable_media.len(), 2);
+        // The settings profile keeps its sixteen-byte header where that hold keeps it:
+        // the same handoff offset and the retained registers, from 48.
+        let profile = resolved
+            .reference
+            .settings
+            .as_ref()
+            .and_then(|layout| layout.profile.as_ref())
+            .unwrap();
+        assert_eq!(profile.loader_offset, hold.loader_offset);
+        assert_eq!(profile.header.size, 16);
+        let first = profile.power_register.unwrap();
+        assert!((first..first + 8).all(|register| hold.retained_registers.contains(&register)));
+        let main = &profile.records["main"];
+        assert_eq!((main.block, main.bytes), (1018, 0x8000));
     }
 
     /// X-T3 5.11 movie recording expects one 1001/30000 s frame, 1801800
@@ -2258,12 +2503,26 @@ mod tests {
         let compiled = definition(&resolved, registers, &[]).expect("definition compiles");
         let parsed: crate::Definition =
             serde_json::from_value(compiled).expect("definition parses");
-        assert_eq!(parsed.ram_size, 2_147_483_648);
+        assert_eq!(parsed.ram_size, 0xf000_0000);
+        assert_eq!(parsed.bus_dram_limit, Some(0x1_0000_0000));
         assert!(parsed.sensor_single_read_descriptor);
-        assert_eq!(parsed.gpio_pad_readback.unwrap()[10], 272);
+        // Port 10 bit 4 (Slot 1 card-detect) is low (inserted), while pad_readback keeps both
+        // card-detect bits (0x110) so runtime removal updates the GPIO data register.
+        assert_eq!(parsed.gpio.unwrap()[10], 0x100);
+        assert_eq!(parsed.gpio_pad_readback.unwrap()[10], 0x110);
         assert_eq!(parsed.xp4_dotlcd.unwrap().transfer_bytes, 19488);
         assert_eq!(parsed.unknown_spi_inputs, vec![0xfff3_5000]);
-        let (_, _, _, _, _, _, _, rtc, _) = parsed.checksum_power_spi.unwrap();
+        assert_eq!(parsed.sd_hosts.len(), 1);
+        assert_eq!(parsed.sd_hosts[0].options.base, 0xfffc_4000);
+        let link = parsed.stabilizer_link.expect("SPI2 stabilizer link");
+        assert_eq!(link.base, 0xfff3_4000);
+        assert_eq!(link.replies.get(&41), Some(&512));
+        let irq_lines: Vec<u32> = parsed.gpio_interrupts.iter().map(|r| r.line).collect();
+        assert_eq!(irq_lines, vec![171, 155, 167, 168]);
+        let (_, _, _, _, _, power_inputs, _, rtc, _) = parsed.checksum_power_spi.unwrap();
+        assert_eq!(power_inputs.get(&47), Some(&2200));
+        assert_eq!(power_inputs.get(&48), Some(&2200));
+        assert_eq!(power_inputs.get(&49), Some(&2200));
         assert_eq!(
             rtc.unwrap().retained_commit_group.unwrap(),
             vec![31, 32, 33, 34]

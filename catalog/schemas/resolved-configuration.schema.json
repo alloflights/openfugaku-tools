@@ -83,6 +83,25 @@
         }
       ]
     },
+    "AdcBandTerm": {
+      "additionalProperties": false,
+      "description": "One ADC connection and the interval required on its sample.",
+      "properties": {
+        "connection_id": {
+          "description": "Body connection carrying this sample.",
+          "type": "string"
+        },
+        "interval": {
+          "$ref": "#/$defs/AdcInterval",
+          "description": "Unconditional interval tested on this sample."
+        }
+      },
+      "required": [
+        "connection_id",
+        "interval"
+      ],
+      "type": "object"
+    },
     "AdcCondition": {
       "description": "Scanner state a callback requires before an analog interval counts.",
       "oneOf": [
@@ -280,23 +299,17 @@
       ]
     },
     "AdcTerm": {
-      "additionalProperties": false,
-      "description": "One ADC connection and the band required by a compound callback.",
-      "properties": {
-        "connection_id": {
-          "description": "Body connection carrying this sample.",
-          "type": "string"
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AdcBandTerm",
+          "description": "One ADC connection and its required sample band."
         },
-        "interval": {
-          "$ref": "#/$defs/AdcInterval",
-          "description": "Unconditional interval tested on this sample."
+        {
+          "$ref": "#/$defs/GpioContactTerm",
+          "description": "One GPIO contact and its required logic level."
         }
-      },
-      "required": [
-        "connection_id",
-        "interval"
       ],
-      "type": "object"
+      "description": "One connection term required by a compound callback."
     },
     "AdditionalUiModes": {
       "additionalProperties": false,
@@ -4424,6 +4437,25 @@
         },
         {
           "additionalProperties": false,
+          "description": "Main power-hold output word: writing 0 releases power and turns the board off.",
+          "properties": {
+            "basis": {
+              "description": "Evidence for this device selection.",
+              "type": "string"
+            },
+            "model": {
+              "const": "power_hold",
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "basis"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Address that only discards reads.",
           "properties": {
             "basis": {
@@ -4597,6 +4629,17 @@
       "additionalProperties": false,
       "description": "Job law of a register block, with its interrupt line on the block.",
       "properties": {
+        "completion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegisterJobCompletion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override the default start-bit or interrupt behavior at completion."
+        },
         "start": {
           "$ref": "#/$defs/HardwareRegisterIdleBits",
           "description": "Start bit."
@@ -13350,7 +13393,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "A callback whose Boolean result is the conjunction of several ADC bands.",
+          "description": "A callback whose Boolean result is the conjunction of ADC bands and optional GPIO contacts.",
           "properties": {
             "callback": {
               "description": "Located callback evaluating all terms.",
@@ -17200,6 +17243,11 @@
           "minimum": 0,
           "type": "integer"
         },
+        "cursor_is_value": {
+          "default": false,
+          "description": "When the cursor observation holds the stored BKUP language value itself\n(as on the X-T1) rather than the native row index (as on the X70).",
+          "type": "boolean"
+        },
         "date_editor": {
           "description": "Calendar editor's year, month, day, hour, minute and selection observation.",
           "format": "uint64",
@@ -17211,6 +17259,11 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "dynamic_menu_node": {
+          "default": false,
+          "description": "When the live menu node pointer is heap-allocated and differs between\nboots (as on the X-T1), so the language screen cannot be recognised by\nmatching `menu_node` and carries no flat child table to verify.",
+          "type": "boolean"
         },
         "firmware_id": {
           "description": "Firmware that offers these menus.",
@@ -17449,7 +17502,7 @@
     },
     "FlashReaderPart": {
       "additionalProperties": false,
-      "description": "The driver word holding the active flash part descriptor. The driver's\nidentification stores one of `descriptors` there, chosen by the part it\nfinds.",
+      "description": "The driver word holding the active flash identification. The driver's\ninitialization stores one of `descriptors` there. On the later XP4 bodies\n(X-T30 2.01, X-E4 2.01, X-T4 2.12, GFX100S 2.13) those are NOR part\ndescriptors chosen by the part found; on X-T3 5.11 (`+0x4c`) they are the\naddresses of the two active command tables (`0x014fbc70`, `0x014fbda4`),\nwhich the stock reader dispatches through rather than a part identification.",
       "properties": {
         "address": {
           "description": "CPU address of the word.",
@@ -17458,7 +17511,7 @@
           "type": "integer"
         },
         "descriptors": {
-          "description": "CPU addresses of the part descriptors the identification stores, ascending.",
+          "description": "CPU addresses of the identification stores the driver can select,\nascending: NOR part descriptors on later XP4 bodies, active command\ntables on X-T3 5.11.",
           "items": {
             "format": "uint64",
             "minimum": 0,
@@ -17683,6 +17736,25 @@
         "icon_index",
         "data_address_offset",
         "data_size_offset"
+      ],
+      "type": "object"
+    },
+    "GpioContactTerm": {
+      "additionalProperties": false,
+      "description": "One GPIO connection and the logic level required on its contact.",
+      "properties": {
+        "connection_id": {
+          "description": "Body connection carrying this digital contact.",
+          "type": "string"
+        },
+        "expected_level": {
+          "description": "Logic level required on the contact.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "connection_id",
+        "expected_level"
       ],
       "type": "object"
     },
@@ -19944,6 +20016,17 @@
           ],
           "description": "Declared processed frame input."
         },
+        "pulse_pads": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetPulsePads"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared GPIO pads that follow tick timer pulse outputs."
+        },
         "sd_cards": {
           "description": "Declared SD cards in the slots of the SD hosts at power-on.",
           "items": {
@@ -20005,6 +20088,28 @@
             "null"
           ]
         },
+        "stabilizer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetStabilizer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared in-body stabilizer controller on a XPP serial port."
+        },
+        "stepper_driver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetStepperDriver"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared stepper-motor driver on a serial port."
+        },
         "still_development": {
           "anyOf": [
             {
@@ -20025,7 +20130,7 @@
               "type": "null"
             }
           ],
-          "description": "Declared register-file peer on a serial port."
+          "description": "Declared sub-CPU register file on a serial port."
         },
         "temperature_input": {
           "anyOf": [
@@ -21626,6 +21731,27 @@
         }
       ]
     },
+    "LiveColorInput": {
+      "additionalProperties": false,
+      "description": "A live-view color unit's page.",
+      "properties": {
+        "base": {
+          "description": "The page's base address.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "basis",
+        "base"
+      ],
+      "type": "object"
+    },
     "LoaderHandoff": {
       "additionalProperties": false,
       "description": "The boot-information block the loader leaves for the kernel.",
@@ -21939,6 +22065,17 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "heap": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StockHeap"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The stock C heap, when it was located: large transfers borrow a buffer there."
             },
             "kind": {
               "const": "stock_sdk",
@@ -22587,6 +22724,20 @@
         "channel",
         "word_bits",
         "select_connection_id"
+      ],
+      "type": "object"
+    },
+    "MoviePacked10Input": {
+      "additionalProperties": false,
+      "description": "The firmware's FHD movie recording programs the packed 10-bit MOVDC output.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "basis"
       ],
       "type": "object"
     },
@@ -25242,17 +25393,6 @@
               "description": "How these facts were established.",
               "type": "string"
             },
-            "fast_readout": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/SensorFastReadout"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "A readout whose frame length follows the sensor's frame-length register, when\ndecoded."
-            },
             "generator_timing": {
               "anyOf": [
                 {
@@ -25262,7 +25402,7 @@
                   "type": "null"
                 }
               ],
-              "description": "A readout whose frame length follows the sensor command block's timing generator\n(+0x194 lines, +0x198 clocks per line), when decoded."
+              "description": "The readouts whose frame length follows the sensor command block's timing generator\n(+0x194 lines, +0x198 clocks per line), when decoded."
             },
             "kind": {
               "const": "image-sensor",
@@ -25708,6 +25848,41 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Two-contact touch panel controller with HID over I2C framing on a control bus: the\nhost reads length-prefixed contact reports from the input register and the part\nraises an interrupt for each.",
+          "properties": {
+            "height": {
+              "description": "Contact coordinate domain, Y in `0..height`.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "hid-touch-panel",
+              "type": "string"
+            },
+            "rotated": {
+              "description": "The panel is mounted turned by 180 degrees: the controller reports a contact at\n(x, y) as (`width` - x, `height` - y).",
+              "type": "boolean"
+            },
+            "width": {
+              "description": "Contact coordinate domain, X in `0..width`.",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "width",
+            "height",
+            "rotated"
           ],
           "type": "object"
         },
@@ -27755,6 +27930,21 @@
       ],
       "type": "object"
     },
+    "RegisterJobCompletion": {
+      "description": "Optional completion behavior for a register block's job.",
+      "oneOf": [
+        {
+          "const": "clear_start_on_status",
+          "description": "Clear the start strobe when setting the status bit.",
+          "type": "string"
+        },
+        {
+          "const": "hold_irq_until_reset",
+          "description": "Clear the start bit and leave the interrupt asserted for an external reset.",
+          "type": "string"
+        }
+      ]
+    },
     "RegisterRange": {
       "additionalProperties": false,
       "description": "A range of registers exposed by a physical component.",
@@ -28440,6 +28630,17 @@
           "description": "Declared basis.",
           "type": "string"
         },
+        "frame_bytes": {
+          "default": null,
+          "description": "Bytes per frame the gauge exchanges: three or four. Omitted means three.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "port": {
           "description": "Serial port base address.",
           "format": "uint64",
@@ -28452,12 +28653,51 @@
             "$ref": "#/$defs/ResetSubCpuRegister"
           },
           "type": "array"
+        },
+        "select": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetBatteryGaugeSelect"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional chip select the body raises before a gauge transfer."
         }
       },
       "required": [
         "basis",
         "port",
         "registers"
+      ],
+      "type": "object"
+    },
+    "ResetBatteryGaugeSelect": {
+      "additionalProperties": false,
+      "description": "GPIO output pad that selects a battery gauge sharing a serial port with\nother logical devices; the gauge answers only while the pad is active.",
+      "properties": {
+        "active_high": {
+          "description": "The gauge answers while the pin reads high.",
+          "type": "boolean"
+        },
+        "pin": {
+          "description": "Pin (bit of the data register) the select drives.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "port": {
+          "description": "GPIO bank whose data register carries the select.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "port",
+        "pin",
+        "active_high"
       ],
       "type": "object"
     },
@@ -28939,6 +29179,17 @@
         "level": {
           "description": "Declared level.",
           "type": "string"
+        },
+        "motor_driver": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetMotorDriver"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared stepper-motor driver on this port."
         },
         "power_checksum_registers": {
           "anyOf": [
@@ -29959,6 +30210,159 @@
       ],
       "type": "object"
     },
+    "ResetMotorClock": {
+      "additionalProperties": false,
+      "description": "A free-running pad: the first word with `word & mask == value` and a\nnon-zero `count_mask` field starts it; it pulses once per period.",
+      "properties": {
+        "count_mask": {
+          "description": "Bits of which at least one must be set to start the clock.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mask": {
+          "description": "Word bits compared with `value`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pad": {
+          "$ref": "#/$defs/ResetMotorPad",
+          "description": "The driven pad."
+        },
+        "period_ticks": {
+          "description": "Virtual ticks per period.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pulse_ticks": {
+          "description": "Virtual ticks the pad stays asserted in each period.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value": {
+          "description": "Word value that starts the clock.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count_mask",
+        "mask",
+        "pad",
+        "period_ticks",
+        "pulse_ticks",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ResetMotorDriver": {
+      "additionalProperties": false,
+      "description": "Declared stepper-motor driver behind one SPI port: it takes 16-bit words\nwhose top four bits select a register and reports on GPIO input pads\n(see `fujimod_emulator_xp4_io::motor_driver`). Its timing is declared.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "clocks": {
+          "description": "Free-running pads started by the first matching word.",
+          "items": {
+            "$ref": "#/$defs/ResetMotorClock"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "moves": {
+          "description": "Counted moves that pulse a done pad when they end.",
+          "items": {
+            "$ref": "#/$defs/ResetMotorMove"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "basis"
+      ],
+      "type": "object"
+    },
+    "ResetMotorMove": {
+      "additionalProperties": false,
+      "description": "A counted move: a word of `register` with non-zero `count_mask` bits\nstarts it; `done` pulses after `ticks_per_count` per count.",
+      "properties": {
+        "count_mask": {
+          "description": "The word's count bits.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "done": {
+          "$ref": "#/$defs/ResetMotorPad",
+          "description": "Pad pulsed when the move ends."
+        },
+        "pulse_ticks": {
+          "description": "Virtual ticks the done pad stays asserted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "register": {
+          "description": "Register: the word's top four bits.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ticks_per_count": {
+          "description": "Virtual ticks per count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count_mask",
+        "done",
+        "pulse_ticks",
+        "register",
+        "ticks_per_count"
+      ],
+      "type": "object"
+    },
+    "ResetMotorPad": {
+      "additionalProperties": false,
+      "description": "One GPIO input pad a motor driver drives, with its asserted level.",
+      "properties": {
+        "active_high": {
+          "description": "Level of the pad while the driver asserts it.",
+          "type": "boolean"
+        },
+        "pin": {
+          "description": "Pin within the bank.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "port": {
+          "description": "GPIO bank.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "active_high",
+        "pin",
+        "port"
+      ],
+      "type": "object"
+    },
     "ResetPadLevel": {
       "additionalProperties": false,
       "description": "Declared gpio gpio facts.",
@@ -30403,6 +30807,17 @@
           "description": "Declared inputs.",
           "type": "object"
         },
+        "power_switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetPowerSwitch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Declared external power-switch word, when the controller carries one."
+        },
         "rtc_basis": {
           "description": "Declared rtc basis.",
           "type": "string"
@@ -30424,6 +30839,48 @@
       ],
       "type": "object"
     },
+    "ResetPowerSwitch": {
+      "additionalProperties": false,
+      "description": "A power-controller input word bit pattern moved by the external power switch.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "mask": {
+          "description": "Bits the switch drives.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "off": {
+          "description": "Masked bits that select power off.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "on": {
+          "description": "Masked bits that select power on.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "register": {
+          "description": "Word the switch moves.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "basis",
+        "register",
+        "mask",
+        "on",
+        "off"
+      ],
+      "type": "object"
+    },
     "ResetProcessedFrameInput": {
       "additionalProperties": false,
       "description": "Declared processed frame input facts.",
@@ -30438,17 +30895,85 @@
           "minimum": 0,
           "type": "integer"
         },
+        "live_color": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveColorInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The processor's live-view color unit, whose programmed film law the\nprocessed frames carry (opt-in). Absent, they carry the shared raster\nlaw."
+        },
         "luma": {
           "description": "Declared luma.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "movie_packed10": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MoviePacked10Input"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The movie outputs also write MOVDC output format 1 (`+08 = 0x101`, 10-bit\n4:2:2 lines), which the firmware programs while it records FHD movies.\nAbsent, that format is refused."
         }
       },
       "required": [
         "basis",
         "frame_period_ticks",
         "luma"
+      ],
+      "type": "object"
+    },
+    "ResetPulsePads": {
+      "additionalProperties": false,
+      "description": "GPIO input pads that follow tick timer pulse outputs: high from each\npulse start for the pulse's duty.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "outputs": {
+          "description": "Each output: tick timer channel, then the GPIO bank, pin and external\ninterrupt line its pulses reach.",
+          "items": {
+            "maxItems": 4,
+            "minItems": 4,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "basis",
+        "outputs"
       ],
       "type": "object"
     },
@@ -30792,6 +31317,21 @@
       ],
       "type": "object"
     },
+    "ResetSensorCfa": {
+      "description": "Color filter array mosaic pattern for a body's still sensor readout.",
+      "oneOf": [
+        {
+          "const": "x-trans",
+          "description": "Fujifilm X-Trans 6x6 color filter array.",
+          "type": "string"
+        },
+        {
+          "const": "bayer-rggb",
+          "description": "Standard 2x2 Bayer RGGB color filter array.",
+          "type": "string"
+        }
+      ]
+    },
     "ResetSensorFrame": {
       "additionalProperties": false,
       "description": "Declared sensor data of the still read-out: a profile the read-out unit\nwrites into the line count, destination and stride the firmware programmed.",
@@ -31100,6 +31640,119 @@
       ],
       "description": "A fixed/protocol SPI input or an explicitly unknown peer."
     },
+    "ResetStabilizer": {
+      "additionalProperties": false,
+      "description": "Declared in-body stabilizer controller behind one X-Processor Pro\nserial port: its power output, ready pad and external interrupt line,\ndeclared delays and optional command replies.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "line": {
+          "description": "External interrupt line the ready pad reaches.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "poll_ticks": {
+          "description": "Guest ticks between power-output samples.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "port": {
+          "description": "Serial port base address.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "power": {
+          "description": "GPIO output the body powers the controller with: bank, register, bit.",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": "array"
+        },
+        "ready": {
+          "description": "Ready input pad the controller drives: bank, pin.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": "array"
+        },
+        "ready_ticks": {
+          "description": "Guest ticks from power-on until the ready pad goes low.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "release_ticks": {
+          "description": "Guest ticks after command 0xc0 until the ready pad goes high again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replies": {
+          "description": "Reply data as (decimal link command id, 16-bit data) pairs;\nunlisted commands answer 0.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "basis",
+        "port",
+        "power",
+        "ready",
+        "line",
+        "ready_ticks",
+        "release_ticks",
+        "poll_ticks"
+      ],
+      "type": "object"
+    },
     "ResetStabilizerLink": {
       "additionalProperties": false,
       "description": "Declared in-body stabilizer controller behind one SPI port: its GPIO\nwiring, its boot delay and its command replies. The link protocol is\nobserved behavior; the boot delay and reply data are declared.",
@@ -31317,6 +31970,259 @@
         "name",
         "samples_per_cell",
         "signal_shift"
+      ],
+      "type": "object"
+    },
+    "ResetStepperDriver": {
+      "additionalProperties": false,
+      "description": "A stepper-motor driver on a serial port: 16-bit command words, per motor a\ncommand nibble with start bit 11, direction bit 10 and a 10-bit step count.",
+      "properties": {
+        "basis": {
+          "description": "Declared basis.",
+          "type": "string"
+        },
+        "motors": {
+          "description": "The driver's motors.",
+          "items": {
+            "$ref": "#/$defs/ResetStepperMotor"
+          },
+          "type": "array"
+        },
+        "port": {
+          "description": "Serial port base address.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "select": {
+          "description": "Chip-select bits of the port's register +0x10 that address the driver\nwhen it shares the port with another serial peer, such as the sub-CPU;\nwords sent without them reach that peer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "step_ticks": {
+          "description": "Ticks per motor step.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "basis",
+        "port",
+        "step_ticks",
+        "motors"
+      ],
+      "type": "object"
+    },
+    "ResetStepperEncoder": {
+      "additionalProperties": false,
+      "description": "A two-phase position encoder turned by a stepper motor, counted by tick\ntimer channels.",
+      "properties": {
+        "counters": {
+          "description": "Tick timer channels that count the encoder, each with its rule.",
+          "items": {
+            "$ref": "#/$defs/ResetStepperEncoderCounter"
+          },
+          "type": "array"
+        },
+        "phases": {
+          "description": "GPIO bank and pin of phase A, then of phase B.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "steps_per_edge": {
+          "description": "Motor steps per encoder edge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "phases",
+        "steps_per_edge",
+        "counters"
+      ],
+      "type": "object"
+    },
+    "ResetStepperEncoderCounter": {
+      "additionalProperties": false,
+      "description": "A tick timer channel counting a stepper encoder.",
+      "properties": {
+        "channel": {
+          "description": "Tick timer channel.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rule": {
+          "$ref": "#/$defs/StepperEncoderRule",
+          "description": "`every-edge`: one count up per edge of either phase; `phase-a`: one\ncount per phase A edge, up forward and down in reverse."
+        }
+      },
+      "required": [
+        "channel",
+        "rule"
+      ],
+      "type": "object"
+    },
+    "ResetStepperMotor": {
+      "additionalProperties": false,
+      "description": "One motor of a stepper-motor driver.",
+      "properties": {
+        "busy": {
+          "description": "GPIO bank, pin and external interrupt line that read high while it moves.",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "Top four bits of the words that command this motor.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "encoder": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetStepperEncoder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Two-phase position encoder the motor turns."
+        },
+        "home": {
+          "description": "Home sensor: bank, pin, external line, the position (forward steps\nfrom reset) at which it rises, and the lower or equal position below\nwhich it falls.",
+          "maxItems": 5,
+          "minItems": 5,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "int64",
+              "type": "integer"
+            },
+            {
+              "format": "int64",
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sensor": {
+          "description": "Position sensor: bank, pin, external line and steps between level changes.",
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "step_counter": {
+          "description": "Unsigned travel pulses: tick timer channel and motor steps per pulse.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command"
       ],
       "type": "object"
     },
@@ -31619,6 +32525,16 @@
           "minimum": 0,
           "type": "integer"
         },
+        "height": {
+          "description": "Touch panel coordinate height, when declared.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "input_ready_irq": {
           "description": "Interrupt line raised for each input-ready edge.",
           "format": "uint32",
@@ -31658,6 +32574,16 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "width": {
+          "description": "Touch panel coordinate width, when declared.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "writable_registers": {
           "description": "Registers that accept writes, including the mode and restart registers.",
@@ -31849,9 +32775,38 @@
       ],
       "type": "object"
     },
+    "ResetXp4SensorDisplaySync": {
+      "additionalProperties": false,
+      "description": "Sensor frames that a display's frame starts, and that display's frame.",
+      "properties": {
+        "display": {
+          "description": "The display controller block.",
+          "type": "string"
+        },
+        "frame_ticks": {
+          "description": "The length of the display's frame, for whichever timing the firmware\nprograms.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lines": {
+          "description": "The generator frame length, in lines, with which the firmware leaves\nthe start of each frame to a trigger. While `display` runs, such\nframes start with its vertical blanking, in any readout.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lines",
+        "display",
+        "frame_ticks"
+      ],
+      "type": "object"
+    },
     "ResetXp4SensorExposure": {
       "additionalProperties": false,
-      "description": "How a still develop's sensor registers set its exposure: a frame of a\nknown readout exposes its length less the shutter line, at the analog gain\n4095 / (4095 - code); a frame whose shutter line is 0 or 1 is the still\nread-out, which the mechanical shutter times.",
+      "description": "How a still develop's sensor registers set its exposure: a frame of a\nknown readout exposes its length less the shutter line, at the analog gain\n4095 / (4095 - code); a frame whose shutter line is 0 or 1 (or, with\n`still_frame_length`, whose frame length is the still's) is the still\nread-out, which the mechanical shutter times.",
       "properties": {
         "gain_register": {
           "description": "Register of the 12-bit gain code's bits 7..0 (the next holds bits 11..8).",
@@ -31901,6 +32856,20 @@
           "minimum": 0,
           "type": "integer"
         },
+        "still_frame_length": {
+          "description": "A frame-length selector for bodies whose still read-out keeps a\nnonzero shutter line: [register of the frame length's low byte (the\nnext holds the high byte), still frame length]. While those registers\nhold that length the frame is the still read-out.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "still_permille": {
           "description": "The still read-out's exposure in thousandths of the last live frame's.",
           "format": "uint32",
@@ -31933,6 +32902,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "display_sync": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetXp4SensorDisplaySync"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Frames whose start the firmware leaves to a display's frame. Absent,\nframes follow their own length."
+        },
         "readout": {
           "description": "The value of sensor register 0x01 that selects the timed readout.",
           "format": "uint8",
@@ -31963,6 +32943,17 @@
         "basis": {
           "description": "Declared basis.",
           "type": "string"
+        },
+        "cfa": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetSensorCfa"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Color filter array mosaic pattern of the sensor readout; absent, X-Trans 6x6."
         },
         "file_site": {
           "description": "X-Trans site (line, sample) of the first sample of a RAW the firmware\nreads back from a RAF file (RAW CONVERSION); absent, such bands refuse.",
@@ -33217,6 +34208,13 @@
             "null"
           ]
         },
+        "high_regions": {
+          "description": "Optional physical DRAM windows above 4 GiB (`>= 0x1_0000_0000`, within\n40-bit physical space), mapped for both processors and DMA masters.",
+          "items": {
+            "$ref": "#/$defs/RunDramHighRegion"
+          },
+          "type": "array"
+        },
         "limit_bytes": {
           "description": "Exclusive mapped DRAM address-space extent in bytes.",
           "format": "uint64",
@@ -33227,6 +34225,29 @@
       "required": [
         "limit_bytes",
         "basis"
+      ],
+      "type": "object"
+    },
+    "RunDramHighRegion": {
+      "additionalProperties": false,
+      "description": "One physical DRAM window above the 32-bit address space (for example,\na 40-bit Cortex-A7 supersection or LPAE buffer window), mapped for both\nprocessors and bus masters.",
+      "properties": {
+        "base": {
+          "description": "Page-aligned physical base address at or above 4 GiB (`0x1_0000_0000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "description": "Page-aligned size in bytes within the 40-bit physical address space.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "base",
+        "size"
       ],
       "type": "object"
     },
@@ -38136,33 +39157,9 @@
       ],
       "type": "object"
     },
-    "SensorFastReadout": {
-      "additionalProperties": false,
-      "description": "An image-sensor readout of decoded line length.",
-      "properties": {
-        "line_ns": {
-          "description": "Length of one line of that readout.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "readout": {
-          "description": "Value of sensor register 0x01 that selects the readout.",
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "readout",
-        "line_ns"
-      ],
-      "type": "object"
-    },
     "SensorGeneratorTiming": {
       "additionalProperties": false,
-      "description": "Frame timing driven by the sensor command block's timing generator (+0x194 lines, +0x198\nclocks per line) in one decoded readout (register 0x01).",
+      "description": "Frame timing driven by the sensor command block's timing generator (+0x194 lines, +0x198\nclocks per line) in the decoded readouts (register 0x01).",
       "properties": {
         "clock_hz": {
           "description": "Sensor timing-generator clock frequency in Hz.",
@@ -38170,12 +39167,25 @@
           "minimum": 0,
           "type": "integer"
         },
-        "readout": {
-          "description": "Value of sensor register 0x01 that selects the timed readout.",
-          "format": "uint8",
-          "maximum": 255,
+        "front_register": {
+          "description": "Sensor register that puts lines in front of the picture, when decoded. With it the focus\nstatistics of a frame see the lens at the exposure of their own lines.",
+          "format": "uint16",
+          "maximum": 65535,
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "readouts": {
+          "description": "Values of sensor register 0x01 that select a timed readout.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         },
         "shutter_register": {
           "description": "Sensor register holding the low byte of the shutter line (the next register holds the high\nbyte); values 0 and 1 mark a mechanically shuttered still readout.",
@@ -38186,7 +39196,7 @@
         }
       },
       "required": [
-        "readout",
+        "readouts",
         "shutter_register",
         "clock_hz"
       ],
@@ -38600,6 +39610,15 @@
         "controller": {
           "description": "SoC block carrying the power-controller endpoint.",
           "type": "string"
+        },
+        "loader_offset": {
+          "description": "Byte offset in the loader handoff block where the boot loader places the\nretained registers, as little-endian words in declared order, at power-on.\nAn application start has no loader, so the emulator copies them there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "off_value": {
           "format": "uint16",
@@ -39440,6 +40459,14 @@
       ],
       "type": "object"
     },
+    "StepperEncoderRule": {
+      "description": "How a tick timer channel counts encoder edges.",
+      "enum": [
+        "every-edge",
+        "phase-a"
+      ],
+      "type": "string"
+    },
     "StillEngineKind": {
       "description": "The still-processing engine a block runs.",
       "oneOf": [
@@ -39474,6 +40501,54 @@
           "type": "string"
         }
       ]
+    },
+    "StockHeap": {
+      "additionalProperties": false,
+      "description": "The stock C heap: its `malloc(bytes)` and `free(pointer)`, and where the allocator\n(dlmalloc, as in newlib) keeps its top chunk. A chunk's size word lies 4 bytes in,\nwith bit 0 set while the chunk before it is in use; its bytes start 8 bytes in.",
+      "properties": {
+        "begin": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "code_checks": {
+          "description": "The allocator's routines and what they call. A camera where these differ keeps\nthe pool buffer.",
+          "items": {
+            "$ref": "#/$defs/CodeCheck"
+          },
+          "type": "array"
+        },
+        "end": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "free": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "malloc": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "top_cell": {
+          "description": "Address of the word that points at the top chunk.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "malloc",
+        "free",
+        "top_cell",
+        "begin",
+        "end",
+        "code_checks"
+      ],
+      "type": "object"
     },
     "StorageSlot": {
       "additionalProperties": false,

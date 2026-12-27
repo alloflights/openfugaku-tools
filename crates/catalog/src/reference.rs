@@ -584,6 +584,7 @@ impl Soc {
                     | crate::soc::BlockDevice::ImagingDsp { .. }
                     | crate::soc::BlockDevice::UnmodeledBusDrain { .. }
                     | crate::soc::BlockDevice::BankCommand { .. }
+                    | crate::soc::BlockDevice::PowerHold { .. }
                     | crate::soc::BlockDevice::RegisterStorage { .. } => {}
                 }
             }
@@ -1653,6 +1654,7 @@ impl Body {
                     || serial.register >= 0x80
                     || registers.iter().any(|&register| register >= 0x80)
                     || distinct.len() != registers.len()
+                    || serial.loader_offset.is_some() && registers.is_empty()
                 {
                     return Err(format!(
                         "body {} has an invalid serial supply hold",
@@ -1837,6 +1839,11 @@ pub struct SerialSupplyHold {
     /// Register words kept by the external power-controller part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_registers: Vec<u8>,
+    /// Byte offset in the loader handoff block where the boot loader places the
+    /// retained registers, as little-endian words in declared order, at power-on.
+    /// An application start has no loader, so the emulator copies them there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_offset: Option<u64>,
 }
 
 /// The physical control and position connected to the supply's wake input.
@@ -2822,7 +2829,6 @@ impl Part {
                 crate::assembly::PeripheralPart::ImageSensor {
                     read_gate,
                     standby_gate,
-                    fast_readout,
                     generator_timing,
                     still_optical_black: _,
                     basis,
@@ -2830,11 +2836,11 @@ impl Part {
                     .iter()
                     .chain(standby_gate)
                     .any(|gate| gate.mask == 0)
-                    || fast_readout
-                        .is_some_and(|readout| readout.readout == 0 || readout.line_ns == 0)
-                    || generator_timing
-                        .is_some_and(|timing| timing.readout == 0 || timing.clock_hz == 0)
-                    || (fast_readout.is_some() && generator_timing.is_some())
+                    || generator_timing.as_ref().is_some_and(|timing| {
+                        timing.readouts.is_empty()
+                            || timing.readouts.contains(&0)
+                            || timing.clock_hz == 0
+                    })
                     || basis.trim().is_empty() =>
                 {
                     return Err(format!("image sensor part {} is invalid", self.id));

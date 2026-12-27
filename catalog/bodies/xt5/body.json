@@ -58,6 +58,18 @@
               "pin": 4,
               "high": false
             }
+          ],
+          "registers": [
+            {
+              "port": 9,
+              "register": 2,
+              "value": 16383
+            },
+            {
+              "port": 11,
+              "register": 2,
+              "value": 16383
+            }
           ]
         }
       ],
@@ -178,10 +190,10 @@
         "select_connection_id": "serial-command-8-read-spi5-select"
       },
       {
-        "part_id": "serial-command-8-mode2",
+        "part_id": "serial-command-8",
         "controller_id": "spi5",
-        "connection_id": "serial-command-8-mode2-spi5-bus",
-        "select_connection_id": "serial-command-8-mode2-spi5-select"
+        "connection_id": "serial-command-8-spi5-bus",
+        "select_connection_id": "serial-command-8-spi5-select"
       },
       {
         "part_id": "unidentified-serial-device",
@@ -249,6 +261,16 @@
           "core3"
         ],
         "basis": "The stock firmware drains the bus with a discarded read of the first address past its DRAM map (Linux 256 MiB plus shared arenas, from the supplied Linux device tree and the firmware memory map)."
+      }
+    ],
+    "card_slots": [
+      {
+        "controller_id": "sd-host-0",
+        "detect_connection_id": "sd-card-detect"
+      },
+      {
+        "controller_id": "sd-host-1",
+        "detect_connection_id": "sd-card-2-detect"
       }
     ]
   },
@@ -560,11 +582,11 @@
       ]
     },
     {
-      "id": "serial-command-8-mode2-spi5-bus",
+      "id": "serial-command-8-spi5-bus",
       "kind": "control"
     },
     {
-      "id": "serial-command-8-mode2-spi5-select",
+      "id": "serial-command-8-spi5-select",
       "kind": "control",
       "signals": [
         {
@@ -715,6 +737,138 @@
           "kind": "lens_aperture_ring"
         }
       ]
+    },
+    {
+      "id": "touch-panel-bus",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "serial",
+          "block_id": "i2c2",
+          "channel": 0,
+          "address": 36
+        },
+        {
+          "kind": "interrupt",
+          "controller_id": "gic-distributor",
+          "line": 102
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt5-432"
+        ],
+        "addresses": [
+          {
+            "firmware_id": "xt5-432",
+            "address": 26120968,
+            "space": "data"
+          },
+          {
+            "firmware_id": "xt5-432",
+            "address": 26129368,
+            "space": "data"
+          }
+        ]
+      }
+    },
+    {
+      "id": "proximity-sensor-bus",
+      "kind": "sensor",
+      "signals": [
+        {
+          "kind": "serial",
+          "block_id": "i2c1",
+          "channel": 0,
+          "address": 57
+        },
+        {
+          "kind": "interrupt",
+          "controller_id": "gic-distributor",
+          "line": 122
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt5-432"
+        ],
+        "addresses": [
+          {
+            "firmware_id": "xt5-432",
+            "address": 26120824,
+            "space": "data"
+          },
+          {
+            "firmware_id": "xt5-432",
+            "address": 26129624,
+            "space": "data"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sd-card-detect",
+      "kind": "sd-card",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 11,
+          "pin": 12,
+          "active_level": false
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt5-431",
+          "xt5-432"
+        ],
+        "addresses": [
+          {
+            "firmware_id": "xt5-431",
+            "address": 20607608,
+            "space": "code"
+          },
+          {
+            "firmware_id": "xt5-432",
+            "address": 20607608,
+            "space": "code"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sd-card-2-detect",
+      "kind": "sd-card",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 9,
+          "pin": 3,
+          "active_level": false
+        }
+      ],
+      "evidence": {
+        "kind": "located",
+        "firmware_ids": [
+          "xt5-431",
+          "xt5-432"
+        ],
+        "addresses": [
+          {
+            "firmware_id": "xt5-431",
+            "address": 20607608,
+            "space": "code"
+          },
+          {
+            "firmware_id": "xt5-432",
+            "address": 20607608,
+            "space": "code"
+          }
+        ]
+      }
     }
   ],
   "parts": [
@@ -726,13 +880,14 @@
     "control-bus-device-68",
     "serial-command-16-read",
     "serial-command-8-read",
-    "serial-command-8-mode2",
+    "serial-command-8",
     "unidentified-serial-device",
     "bis-configuration",
     "lsm6ds",
     "x-trans-5-hr-image-sensor",
     "xf18-55-lens",
-    "xt5-stabilizer-stage"
+    "xt5-stabilizer-stage",
+    "xt5-touch-panel"
   ],
   "wiring": [
     {
@@ -768,6 +923,12 @@
       "target_id": "control-bus-device-68",
       "signal": "serial_data",
       "address": 104
+    },
+    {
+      "source_id": "i2c2",
+      "target_id": "xt5-touch-panel",
+      "signal": "serial_data",
+      "address": 36
     }
   ]
 }

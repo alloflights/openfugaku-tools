@@ -186,7 +186,11 @@ impl Session {
             {
                 return Err("snapshot observation batch differs".into());
             }
-            session.core.board.watch_pcs(&batch[0].1)?;
+            // A session installs only watches of first entries (`watch_pcs`).
+            session
+                .core
+                .board
+                .watch_pcs(&batch[0].1, fujimod_emulator::board::WatchEntries::First)?;
         }
         let mut frames = BTreeMap::new();
         for (image, rgba) in header.frames.into_iter().zip(encoded.blobs()) {

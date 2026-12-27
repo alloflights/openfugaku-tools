@@ -62,7 +62,8 @@ Run flags: --seconds N (guest time), --wall-seconds N (host time), --instruction
 --patch FILE, --stub NAME@ADDR=VALUE..., --discovery, --cpu-backend unicorn|dynarmic,\n\
 --dump ADDR:LEN[;...], --hash ADDR:LEN[;...] (XP5 and application runs; dumps go to --output DIR\n\
 or the current directory), and for XP5\n\
---manifest FILE, --watch-pcs ADDR[,ADDR...], --watch-writes ADDR:LEN[,...] (physical),\n\
+--manifest FILE, --watch-pcs ADDR[,ADDR...] (each processor's first entry of each address; with\n\
+--watch-every-entry, every entry in order), --watch-writes ADDR:LEN[,...] (physical),\n\
 --watch-reads ADDR:LEN[,...] (processor; one processor runs at a time).\n\
 --gui opens the desktop window connected to the session; it applies --patch, timed from the\n\
 window's start. A --gui run logs everything it prints to a session log (~/Library/Logs/FujiMod on\n\
@@ -165,6 +166,8 @@ struct RunFlags {
     allow_custom_firmware: bool,
     manifest: Option<String>,
     watch_pcs: Option<String>,
+    /// `--watch-every-entry`: record every entry of the `--watch-pcs` addresses.
+    watch_every_entry: bool,
     watch_writes: Option<String>,
     watch_reads: Option<String>,
     dump: Option<String>,
@@ -193,7 +196,7 @@ enum Command {
     FirmwareFetch(firmware_fetch::Arguments),
 }
 
-/// Flags that take a value; `--gui`, `--discovery` and `--allow-custom-firmware` are switches.
+/// Flags that take a value; `--gui`, `--discovery`, `--allow-custom-firmware` and `--watch-every-entry` are switches.
 const VALUED: [&str; 30] = [
     "--camera",
     "--actions",
@@ -249,15 +252,17 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             .to_str()
             .ok_or("option name is not UTF-8")?
             .to_owned();
-        if key == "--gui" || key == "--discovery" || key == "--allow-custom-firmware" {
+        let switch = match key.as_str() {
+            "--gui" => Some(&mut gui),
+            "--discovery" => Some(&mut run.discovery),
+            "--allow-custom-firmware" => Some(&mut run.allow_custom_firmware),
+            "--watch-every-entry" => Some(&mut run.watch_every_entry),
+            _ => None,
+        };
+        if let Some(flag) = switch {
             if command == "open" && key != "--gui" {
                 return Err(format!("{key} applies to boot, not open"));
             }
-            let flag = match key.as_str() {
-                "--gui" => &mut gui,
-                "--discovery" => &mut run.discovery,
-                _ => &mut run.allow_custom_firmware,
-            };
             if std::mem::replace(flag, true) {
                 return Err(format!("duplicate option: {key}"));
             }
@@ -374,6 +379,9 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     run.patch = take("--patch");
     run.manifest = take("--manifest");
     run.watch_pcs = take("--watch-pcs");
+    if run.watch_every_entry && run.watch_pcs.is_none() {
+        return Err("--watch-every-entry requires --watch-pcs".into());
+    }
     run.watch_writes = take("--watch-writes");
     run.watch_reads = take("--watch-reads");
     run.dump = take("--dump");
@@ -1227,6 +1235,7 @@ fn run_xp5(boot_options: Boot) -> Result<Outcome, String> {
         save_snapshot: boot_options.path(&run_options.save_snapshot),
         manifest: boot_options.path(&run_options.manifest),
         watch_pcs: run_options.watch_pcs.clone(),
+        watch_every_entry: run_options.watch_every_entry,
         watch_writes: run_options.watch_writes.clone(),
         watch_reads: run_options.watch_reads.clone(),
         pc_trace,
@@ -1322,15 +1331,24 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     if !card.present || card.write_protected {
         return Err("an application-profile start always has a writable card".into());
     }
+    let trace_output = options.pc_trace()?;
+    let cpu_backend = resolved.configuration.cpu_backend();
+    let policy =
+        options.execution_policy(trace_output.is_some() || cpu_backend == RunCpuBackend::Dynarmic);
     let request = boot::application::Startup {
         update: options.files.update.clone(),
+        boot_rom: options.files.boot_rom.clone(),
         plan: options.application_plan.clone(),
         card_image: card.image,
+        card_medium: None,
         card_files: card.files,
+        nor: None,
+        profile_header: None,
         second_card: options.cards.sd_card_2.as_ref().map(Boot::card),
         camera_settings: options.settings.clone(),
         discovery: run.discovery,
         quantum: run.quantum,
+        execution_policy: policy,
     };
     let instructions = run.instruction_limit;
     let duration = Boot::duration(run.seconds, "seconds")?;
@@ -1349,10 +1367,6 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     } else {
         boot::host::parse_power_inputs(&options.actions.power.join(","))?
     });
-    let trace_output = options.pc_trace()?;
-    let cpu_backend = resolved.configuration.cpu_backend();
-    let policy =
-        options.execution_policy(trace_output.is_some() || cpu_backend == RunCpuBackend::Dynarmic);
     let mut patches = boot::patch::Schedule::from_path(options.path(&run.patch).as_deref(), &[])?;
     let scene = options
         .scene
@@ -1409,12 +1423,14 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
         snapshot.restore(session)?;
     }
     session.board.set_execution_policy(policy)?;
-    boot::host::schedule_positions(
-        session,
-        &resolved.reference,
-        started.ticks_per_second,
-        &options.actions.positions,
-    )?;
+    let mut positions = {
+        let now = session.board.now();
+        boot::host::PendingPositions::new(
+            now,
+            started.ticks_per_second,
+            &options.actions.positions,
+        )?
+    };
     session.board.install_discovery_callee_stubs(&stubs)?;
     let trace = trace_output
         .as_ref()
@@ -1437,7 +1453,7 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
     let status_period =
         status.map(|duration| boot::host::duration_ticks(duration, started.ticks_per_second));
     let mut next_status = status_period.map(|_| start);
-    let mut next_frame = output.as_ref().map(|_| start);
+    let mut next_frame = (output.is_some() || screenshot.is_some()).then_some(start);
     let mut sequences = BTreeMap::new();
     let mut state = started.run_with(instructions, duration, |board| {
         let (counts, now) = board.progress();
@@ -1485,6 +1501,10 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
             adc_events.pop_front();
         }
         let next_patch = patches.advance(&board.board, now, start, board.ticks_per_second)?;
+        let next_position = {
+            let boot::application::Board::Shared(session) = &mut board.board;
+            positions.advance(session, &resolved.reference, board.ticks_per_second, now)?
+        };
         if let Some(loaded) = &mut loaded_mod {
             loaded.advance(&board.board, now, &stubbed)?;
         }
@@ -1505,23 +1525,25 @@ fn run_application(mut options: Boot) -> Result<Outcome, String> {
                 .map(|period| now.saturating_add(period));
         }
         if next_frame.is_some_and(|at| at <= now) {
-            frames.capture(
-                output.as_deref().unwrap(),
-                board.display_frames(),
-                &mut sequences,
-            )?;
+            if let Some(directory) = output.as_deref() {
+                frames.capture(directory, board.display_frames(), &mut sequences)?;
+            }
             next_frame = Some(now.saturating_add((board.ticks_per_second / 30).max(1)));
+            // Ask for the frame the displays present before the next capture.
+            board.request_scanouts();
         }
         Ok(next_status
             .into_iter()
             .chain(next_frame)
             .chain(next_patch)
+            .chain(next_position)
             .chain(next_key)
             .chain(next_power)
             .chain(next_picture)
             .chain(next_adc)
             .min())
     })?;
+    positions.finish()?;
     if let Some(directory) = &output {
         frames.capture(directory, started.display_frames(), &mut sequences)?;
         frames.finish()?;
@@ -1587,6 +1609,9 @@ fn run_window(mut options: Boot) -> Result<Outcome, String> {
         update: options.files.update.clone(),
         boot_rom: options.files.boot_rom.clone(),
         nand: options.camera_path(&options.camera.nand_image),
+        nor: None,
+        profile_header: None,
+        card_medium: None,
         settings: None,
         camera: emulator::settings_camera(&options.library, &options.resolved)
             .map_err(|error| error.to_string())?,
@@ -1689,13 +1714,14 @@ fn run_open(arguments: Arguments) -> Result<Outcome, String> {
     });
     if arguments.gui {
         let selection = opened.resolved.reference.clone();
+        let power_cycle = opened.xp4_power_cycle();
+        let mut live = fujimod_emulator_gui::Live::new(opened.into_camera(), selection);
+        if let Some(reopen) = power_cycle {
+            live = live.with_power_cycle(reopen);
+        }
         let room = fujimod_emulator_gui::Room::loopback()?;
         let mut window = session_window(&room.endpoint().url)?;
-        let served = fujimod_emulator_gui::serve(
-            fujimod_emulator_gui::Live::new(opened.into_camera(), selection),
-            room,
-            &mut || window.open(),
-        )?;
+        let served = fujimod_emulator_gui::serve(live, room, &mut || window.open())?;
         window.wait()?;
         report["window"] = served;
     }
@@ -1946,6 +1972,50 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    /// `--watch-every-entry` is a boot switch that goes with `--watch-pcs`.
+    #[test]
+    fn watch_every_entry_is_a_boot_switch_that_needs_watch_pcs() {
+        let first = arguments(
+            parse_command(args(&[
+                "boot",
+                "--camera",
+                "a.json",
+                "--watch-pcs",
+                "0x1000",
+            ]))
+            .unwrap(),
+        );
+        assert!(!first.run.watch_every_entry);
+        let every = arguments(
+            parse_command(args(&[
+                "boot",
+                "--camera",
+                "a.json",
+                "--watch-every-entry",
+                "--watch-pcs",
+                "0x1000,0x2000",
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(every.run.watch_pcs.as_deref(), Some("0x1000,0x2000"));
+        assert!(every.run.watch_every_entry);
+        let error = |flags: &[&str]| parse_command(args(flags)).err().unwrap();
+        let alone = error(&["boot", "--camera", "a.json", "--watch-every-entry"]);
+        assert!(alone.contains("requires --watch-pcs"), "{alone}");
+        let twice = error(&[
+            "boot",
+            "--camera",
+            "a.json",
+            "--watch-pcs",
+            "0x1000",
+            "--watch-every-entry",
+            "--watch-every-entry",
+        ]);
+        assert!(twice.contains("duplicate option"), "{twice}");
+        let open = error(&["open", "--camera", "a.json", "--watch-every-entry"]);
+        assert!(open.contains("applies to boot, not open"), "{open}");
     }
 
     #[test]

@@ -140,6 +140,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../stage-source.cmake");
     println!("cargo:rerun-if-changed=../patches/translated-code-backing.patch");
     println!("cargo:rerun-if-changed=../patches/atomic64-probe.patch");
+    println!("cargo:rerun-if-changed=../patches/vmem-translate-hwaddr.patch");
 
     let mut config = cmake::Config::new(&staged);
     config

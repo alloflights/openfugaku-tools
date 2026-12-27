@@ -438,6 +438,12 @@ pub struct TouchChipInput {
     pub input_ready_irq: u32,
     /// Host virtual ticks per second; a positive multiple of 100.
     pub ticks_per_second: u64,
+    /// Touch panel coordinate width, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    /// Touch panel coordinate height, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
     /// Declared basis.
     pub basis: String,
 }
@@ -517,6 +523,106 @@ pub struct ShutterInput {
     pub sensors: Vec<(u64, u64)>,
     /// Ticks per motor step.
     pub step_ticks: u64,
+}
+
+/// A stepper-motor driver on a serial port: 16-bit command words, per motor a
+/// command nibble with start bit 11, direction bit 10 and a 10-bit step count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetStepperDriver"))]
+pub struct StepperDriverInput {
+    /// Declared basis.
+    pub basis: String,
+    /// Serial port base address.
+    pub port: u64,
+    /// Ticks per motor step.
+    pub step_ticks: u64,
+    /// The driver's motors.
+    pub motors: Vec<StepperMotorInput>,
+    /// Chip-select bits of the port's register +0x10 that address the driver
+    /// when it shares the port with another serial peer, such as the sub-CPU;
+    /// words sent without them reach that peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<u64>,
+}
+
+/// One motor of a stepper-motor driver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetStepperMotor"))]
+pub struct StepperMotorInput {
+    /// Top four bits of the words that command this motor.
+    pub command: u64,
+    /// GPIO bank, pin and external interrupt line that read high while it moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<(u64, u64, u64)>,
+    /// Position sensor: bank, pin, external line and steps between level changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<(u64, u64, u64, u64)>,
+    /// Home sensor: bank, pin, external line, the position (forward steps
+    /// from reset) at which it rises, and the lower or equal position below
+    /// which it falls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<(u64, u64, u64, i64, i64)>,
+    /// Two-phase position encoder the motor turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<StepperEncoderInput>,
+    /// Unsigned travel pulses: tick timer channel and motor steps per pulse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_counter: Option<(u64, u64)>,
+}
+
+/// A two-phase position encoder turned by a stepper motor, counted by tick
+/// timer channels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetStepperEncoder"))]
+pub struct StepperEncoderInput {
+    /// GPIO bank and pin of phase A, then of phase B.
+    pub phases: [(u64, u64); 2],
+    /// Motor steps per encoder edge.
+    pub steps_per_edge: u64,
+    /// Tick timer channels that count the encoder, each with its rule.
+    pub counters: Vec<StepperEncoderCounter>,
+}
+
+/// A tick timer channel counting a stepper encoder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetStepperEncoderCounter"))]
+pub struct StepperEncoderCounter {
+    /// Tick timer channel.
+    pub channel: u64,
+    /// `every-edge`: one count up per edge of either phase; `phase-a`: one
+    /// count per phase A edge, up forward and down in reverse.
+    pub rule: StepperEncoderRule,
+}
+
+/// How a tick timer channel counts encoder edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum StepperEncoderRule {
+    EveryEdge,
+    PhaseA,
+}
+
+/// GPIO input pads that follow tick timer pulse outputs: high from each
+/// pulse start for the pulse's duty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetPulsePads"))]
+pub struct PulsePadsInput {
+    /// Declared basis.
+    pub basis: String,
+    /// Each output: tick timer channel, then the GPIO bank, pin and external
+    /// interrupt line its pulses reach.
+    pub outputs: Vec<(u64, u64, u64, u64)>,
 }
 
 /// Keys whose GPIO inputs also reach external interrupt lines.
@@ -811,6 +917,36 @@ pub struct ProcessedFrameInput {
     pub frame_period_ticks: u64,
     /// Declared luma.
     pub luma: u64,
+    /// The processor's live-view color unit, whose programmed film law the
+    /// processed frames carry (opt-in). Absent, they carry the shared raster
+    /// law.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_color: Option<LiveColorInput>,
+    /// The movie outputs also write MOVDC output format 1 (`+08 = 0x101`, 10-bit
+    /// 4:2:2 lines), which the firmware programs while it records FHD movies.
+    /// Absent, that format is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_packed10: Option<MoviePacked10Input>,
+}
+
+/// The firmware's FHD movie recording programs the packed 10-bit MOVDC output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MoviePacked10Input {
+    /// Declared basis.
+    pub basis: String,
+}
+
+/// A live-view color unit's page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LiveColorInput {
+    /// Declared basis.
+    pub basis: String,
+    /// The page's base address.
+    pub base: u64,
 }
 
 /// Declared statistics scene facts.
@@ -948,6 +1084,27 @@ pub struct PowerRegisters {
     pub rtc_basis: String,
     /// Declared rtc ticks per second.
     pub rtc_ticks_per_second: u64,
+    /// Declared external power-switch word, when the controller carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_switch: Option<PowerSwitch>,
+}
+
+/// A power-controller input word bit pattern moved by the external power switch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetPowerSwitch"))]
+pub struct PowerSwitch {
+    /// Declared basis.
+    pub basis: String,
+    /// Word the switch moves.
+    pub register: u64,
+    /// Bits the switch drives.
+    pub mask: u64,
+    /// Masked bits that select power on.
+    pub on: u64,
+    /// Masked bits that select power off.
+    pub off: u64,
 }
 
 /// Declared disable writes facts.
@@ -1152,6 +1309,81 @@ pub struct FixedSpiInputs {
     /// Declared in-body stabilizer controller on this port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilizer_link: Option<StabilizerLink>,
+    /// Declared stepper-motor driver on this port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_driver: Option<MotorDriver>,
+}
+
+/// Declared stepper-motor driver behind one SPI port: it takes 16-bit words
+/// whose top four bits select a register and reports on GPIO input pads
+/// (see `fujimod_emulator_xp4_io::motor_driver`). Its timing is declared.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetMotorDriver"))]
+pub struct MotorDriver {
+    /// Declared basis.
+    pub basis: String,
+    /// Counted moves that pulse a done pad when they end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moves: Option<Vec<MotorMove>>,
+    /// Free-running pads started by the first matching word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clocks: Option<Vec<MotorClock>>,
+}
+
+/// One GPIO input pad a motor driver drives, with its asserted level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetMotorPad"))]
+pub struct MotorPad {
+    /// Level of the pad while the driver asserts it.
+    pub active_high: bool,
+    /// Pin within the bank.
+    pub pin: u64,
+    /// GPIO bank.
+    pub port: u64,
+}
+
+/// A counted move: a word of `register` with non-zero `count_mask` bits
+/// starts it; `done` pulses after `ticks_per_count` per count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetMotorMove"))]
+pub struct MotorMove {
+    /// The word's count bits.
+    pub count_mask: u64,
+    /// Pad pulsed when the move ends.
+    pub done: MotorPad,
+    /// Virtual ticks the done pad stays asserted.
+    pub pulse_ticks: u64,
+    /// Register: the word's top four bits.
+    pub register: u64,
+    /// Virtual ticks per count.
+    pub ticks_per_count: u64,
+}
+
+/// A free-running pad: the first word with `word & mask == value` and a
+/// non-zero `count_mask` field starts it; it pulses once per period.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetMotorClock"))]
+pub struct MotorClock {
+    /// Bits of which at least one must be set to start the clock.
+    pub count_mask: u64,
+    /// Word bits compared with `value`.
+    pub mask: u64,
+    /// The driven pad.
+    pub pad: MotorPad,
+    /// Virtual ticks per period.
+    pub period_ticks: u64,
+    /// Virtual ticks the pad stays asserted in each period.
+    pub pulse_ticks: u64,
+    /// Word value that starts the clock.
+    pub value: u64,
 }
 
 /// One GPIO pad.
@@ -1325,6 +1557,21 @@ pub struct SubCpuClock {
     pub ticks_per_second: u64,
 }
 
+/// GPIO output pad that selects a battery gauge sharing a serial port with
+/// other logical devices; the gauge answers only while the pad is active.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetBatteryGaugeSelect"))]
+pub struct GaugeSelect {
+    /// GPIO bank whose data register carries the select.
+    pub port: u64,
+    /// Pin (bit of the data register) the select drives.
+    pub pin: u64,
+    /// The gauge answers while the pin reads high.
+    pub active_high: bool,
+}
+
 /// Declared byte-frame register peer behind one serial port.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1338,6 +1585,12 @@ pub struct BatteryGaugeInputs {
     /// Sixteen-bit registers, named by the even command byte, that do not
     /// read zero after reset.
     pub registers: Vec<SubCpuRegister>,
+    /// Optional chip select the body raises before a gauge transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<GaugeSelect>,
+    /// Bytes per frame the gauge exchanges: three or four. Omitted means three.
+    #[serde(default)]
+    pub frame_bytes: Option<u8>,
 }
 
 /// Declared serial port with nothing attached.
@@ -1678,6 +1931,27 @@ pub struct Xp4SensorFrameTiming {
     pub shutter_register: u16,
     /// Clock of the timing generator's line length.
     pub clock_hz: u64,
+    /// Frames whose start the firmware leaves to a display's frame. Absent,
+    /// frames follow their own length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_sync: Option<Xp4SensorDisplaySync>,
+}
+
+/// Sensor frames that a display's frame starts, and that display's frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetXp4SensorDisplaySync"))]
+pub struct Xp4SensorDisplaySync {
+    /// The generator frame length, in lines, with which the firmware leaves
+    /// the start of each frame to a trigger. While `display` runs, such
+    /// frames start with its vertical blanking, in any readout.
+    pub lines: u16,
+    /// The display controller block.
+    pub display: String,
+    /// The length of the display's frame, for whichever timing the firmware
+    /// programs.
+    pub frame_ticks: u64,
 }
 
 impl Xp4SensorFrameTiming {
@@ -1685,6 +1959,13 @@ impl Xp4SensorFrameTiming {
     pub fn validate(&self) -> Result<(), String> {
         if self.basis.trim().is_empty() || self.clock_hz == 0 {
             return Err("XP4 sensor frame timing requires a basis and a clock".into());
+        }
+        if self
+            .display_sync
+            .as_ref()
+            .is_some_and(|sync| sync.lines == 0 || sync.display.is_empty() || sync.frame_ticks == 0)
+        {
+            return Err("XP4 sensor display sync requires lines, a display and its frame".into());
         }
         Ok(())
     }
@@ -1810,6 +2091,18 @@ impl Xp4KbEngine {
     }
 }
 
+/// Color filter array mosaic pattern for a body's still sensor readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetSensorCfa"))]
+pub enum SensorCfa {
+    /// Fujifilm X-Trans 6x6 color filter array.
+    XTrans,
+    /// Standard 2x2 Bayer RGGB color filter array.
+    BayerRggb,
+}
+
 /// The XP4 still develop from the sensor: a full-height sensor RAW DMA
 /// frame is the still picture, written from the host scene, and RECC
 /// develops its bands from the picture it recorded through the colour pages
@@ -1858,11 +2151,15 @@ pub struct Xp4StillDevelop {
     /// read-out's black from them); absent, none are written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical_black_level: Option<u32>,
+    /// Color filter array mosaic pattern of the sensor readout; absent, X-Trans 6x6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfa: Option<SensorCfa>,
 }
 
 /// How a still develop's sensor registers set its exposure: a frame of a
 /// known readout exposes its length less the shutter line, at the analog gain
-/// 4095 / (4095 - code); a frame whose shutter line is 0 or 1 is the still
+/// 4095 / (4095 - code); a frame whose shutter line is 0 or 1 (or, with
+/// `still_frame_length`, whose frame length is the still's) is the still
 /// read-out, which the mechanical shutter times.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1884,6 +2181,12 @@ pub struct Xp4SensorExposure {
     pub programmed_register: u16,
     /// The still read-out's exposure in thousandths of the last live frame's.
     pub still_permille: u32,
+    /// A frame-length selector for bodies whose still read-out keeps a
+    /// nonzero shutter line: [register of the frame length's low byte (the
+    /// next holds the high byte), still frame length]. While those registers
+    /// hold that length the frame is the still read-out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still_frame_length: Option<[u32; 2]>,
 }
 
 impl Xp4StillDevelop {
@@ -1915,7 +2218,10 @@ impl Xp4StillDevelop {
                     .iter()
                     .any(|&[mode, lines]| mode > 0xff || lines == 0)
                 || law.reference_lines == 0
-                || law.still_permille == 0)
+                || law.still_permille == 0
+                || law.still_frame_length.is_some_and(|[register, lines]| {
+                    register > 0xffff || lines == 0 || lines > 0xffff
+                }))
         {
             return Err("XP4 sensor exposure needs readouts of 8-bit values and positive lines, reference lines and still exposure".into());
         }
@@ -1962,6 +2268,59 @@ pub struct CaptureInputs {
     pub timing: String,
     /// Declared basis.
     pub basis: String,
+}
+
+/// Declared in-body stabilizer controller behind one X-Processor Pro
+/// serial port: its power output, ready pad and external interrupt line,
+/// declared delays and optional command replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetStabilizer"))]
+pub struct StabilizerInputs {
+    /// Declared basis.
+    pub basis: String,
+    /// Serial port base address.
+    pub port: u64,
+    /// GPIO output the body powers the controller with: bank, register, bit.
+    pub power: (u64, u64, u64),
+    /// Ready input pad the controller drives: bank, pin.
+    pub ready: (u64, u64),
+    /// External interrupt line the ready pad reaches.
+    pub line: u64,
+    /// Guest ticks from power-on until the ready pad goes low.
+    pub ready_ticks: u64,
+    /// Guest ticks after command 0xc0 until the ready pad goes high again.
+    pub release_ticks: u64,
+    /// Guest ticks between power-output samples.
+    pub poll_ticks: u64,
+    /// Reply data as (decimal link command id, 16-bit data) pairs;
+    /// unlisted commands answer 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<(u64, u64)>,
+}
+
+impl StabilizerInputs {
+    /// Check the declared pads, line and delays before board construction.
+    pub fn validate(&self) -> Result<(), String> {
+        let (bank, register, bit) = self.power;
+        let (ready_bank, pin) = self.ready;
+        if bank >= 16 || register >= 5 || bit >= 16 || ready_bank >= 16 || pin >= 16 {
+            return Err("stabilizer pad is outside the X-Processor Pro bank range".into());
+        }
+        if self.line >= 16 {
+            return Err("stabilizer line is outside the external interrupt lines".into());
+        }
+        if [self.ready_ticks, self.release_ticks, self.poll_ticks].contains(&0) {
+            return Err("stabilizer delays must be positive".into());
+        }
+        for &(id, data) in &self.replies {
+            if id >= 0x200 || data > u64::from(u16::MAX) {
+                return Err(format!("stabilizer reply {id:#x} is out of range"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Declared hardware reset facts.
@@ -2072,6 +2431,12 @@ pub struct HardwareReset {
     /// Declared keys on external interrupt lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_lines: Option<KeyLinesInput>,
+    /// Declared stepper-motor driver on a serial port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stepper_driver: Option<StepperDriverInput>,
+    /// Declared GPIO pads that follow tick timer pulse outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pulse_pads: Option<PulsePadsInput>,
     /// Declared GPIO pads wired to level-sensitive interrupt inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpio_interrupts: Option<GpioInterruptsInput>,
@@ -2090,9 +2455,12 @@ pub struct HardwareReset {
     /// Declared spi inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spi_inputs: Option<BTreeMap<String, SpiInputs>>,
-    /// Declared register-file peer on a serial port.
+    /// Declared sub-CPU register file on a serial port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_cpu: Option<SubCpuInputs>,
+    /// Declared in-body stabilizer controller on a XPP serial port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilizer: Option<StabilizerInputs>,
     /// Declared USB port: the cable's VBUS pin and the link speed a host
     /// negotiates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2139,6 +2507,7 @@ mod tests {
             readout: 0,
             shutter_register: 0x18,
             clock_hz,
+            display_sync: None,
         };
         assert!(timing("declared", 72_000_000).validate().is_ok());
         assert!(timing(" ", 72_000_000).validate().is_err());

@@ -95,7 +95,7 @@ const NOTED_SCENE_WRITE: u8 = 4;
 /// A host picture for a run of `width` x `height`: packed 4:2:2 lines of
 /// `width * 2` bytes, or `None` to encode the source buffer as programmed.
 pub type SceneSource = fn(cx: &Cx<'_>, width: usize, height: usize) -> Option<Vec<u8>>;
-const MAX_STREAM: usize = 64 * 1024 * 1024;
+const MAX_STREAM: usize = 128 * 1024 * 1024;
 
 /// How the encoder treats words other than its run registers.
 pub enum Registers {
@@ -122,9 +122,9 @@ pub struct Contract {
     pub table_gate: (u64, u32),
     /// Word whose [`DONE`] bit masks the completion interrupt.
     pub interrupt_mask: u64,
-    /// Physical address of the encoder's memory type word outside the
-    /// window. Only type 0 (the flat physical map) is modeled.
-    pub memory_type: Option<u64>,
+    /// Physical address of the encoder's external destination high-address word
+    /// (`PA[33:32]`, bits 1..0) outside the register window.
+    pub destination_high: Option<u64>,
 }
 
 impl Contract {
@@ -150,7 +150,7 @@ impl Contract {
             && mask(self.table_gate.0).is_some_and(|m| m & self.table_gate.1 != 0)
             && self.table_gate.1.count_ones() == 1
             && mask(self.interrupt_mask).is_some_and(|m| m & DONE != 0)
-            && self.memory_type.is_none_or(|a| {
+            && self.destination_high.is_none_or(|a| {
                 a & 3 == 0 && a <= u64::from(u32::MAX) - 3 && !(base..base + WINDOW).contains(&a)
             });
         if valid {
@@ -262,7 +262,7 @@ impl Encoder {
     pub fn windows(&self) -> Vec<(u64, u64)> {
         let mut windows = vec![(self.base, self.base + WINDOW)];
         if let Registers::Declared(Contract {
-            memory_type: Some(address),
+            destination_high: Some(address),
             ..
         }) = self.registers
         {
@@ -293,11 +293,16 @@ impl Encoder {
     fn interrupt(&self) -> bool {
         self.state.status & DONE != 0 && self.mask_word().is_none_or(|o| self.word(o) & DONE == 0)
     }
-    /// A buffer address: the low word, and bits 34..32 from `high` under
-    /// the wide contract.
+    /// A buffer address: the low word, plus high address bits under the wide
+    /// contract (bits 34..32) or a declared external destination high-address
+    /// word (bits 33..32).
     fn address(&self, low: u64, high: u64) -> u64 {
         let high = if self.wide() {
             u64::from(self.word(high) & 7) << 32
+        } else if high == DESTINATION_HIGH
+            && self.contract().and_then(|c| c.destination_high).is_some()
+        {
+            u64::from(self.word(DESTINATION_HIGH) & 3) << 32
         } else {
             0
         };
@@ -479,6 +484,12 @@ impl Device for Encoder {
         self.name
     }
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
+        if size == 4
+            && let Some(destination_high) = self.contract().and_then(|c| c.destination_high)
+            && address == destination_high
+        {
+            return u64::from(self.word(DESTINATION_HIGH) & 3);
+        }
         let offset = address.wrapping_sub(self.base);
         if size != 4
             || offset & 3 != 0
@@ -493,7 +504,7 @@ impl Device for Encoder {
         u64::from(match offset {
             STATUS => self.state.status | READY,
             STREAM => self.state.stream,
-            // A stream is at most 64 MiB, so bit 32 of its size is clear.
+            // A stream is at most 128 MiB, so bit 32 of its size is clear.
             STREAM_HIGH if self.wide() => 0,
             CONTROL => self.word(CONTROL) & !(START | RESET),
             o => self.word(o),
@@ -506,11 +517,17 @@ impl Device for Encoder {
         if size != 4 {
             return cx.unmodeled();
         }
-        if let Some(memory_type) = self.contract().and_then(|c| c.memory_type)
-            && address == memory_type
+        if let Some(destination_high) = self.contract().and_then(|c| c.destination_high)
+            && address == destination_high
         {
-            if value != 0 {
-                cx.fail(format!("JPEG encoder memory type {value} is not modeled"));
+            if value & !3 != 0 {
+                cx.fail(format!(
+                    "JPEG encoder destination high address bits {value:#x} are not modeled"
+                ));
+            } else if value == 0 {
+                self.state.words.remove(&DESTINATION_HIGH);
+            } else {
+                self.state.words.insert(DESTINATION_HIGH, value);
             }
             return;
         }
@@ -599,6 +616,9 @@ impl Encoder {
     fn check(&self, state: &State) -> Result<(), String> {
         let undeclared = |o: &u64, v: &u32| {
             self.contract().is_some_and(|c| {
+                if c.destination_high.is_some() && *o == DESTINATION_HIGH {
+                    return v & !3 != 0;
+                }
                 !c.writable
                     .iter()
                     .any(|&(w, m)| w == *o && v & !m == 0 && w != STATUS && w != TABLES)
@@ -643,7 +663,7 @@ const D_OUTPUT_HIGH: u64 = 0x140;
 const D_LIMIT_HIGH: u64 = 0x144;
 const D_END_HIGH: u64 = 0x148;
 const D_STREAM_HIGH: u64 = 0x14c;
-const MAX_SIDE: usize = 8192;
+const MAX_SIDE: usize = 16_384;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1153,6 +1173,85 @@ mod tests {
             .unwrap()
             .restore(&saved)
             .unwrap();
+    }
+
+    #[test]
+    fn the_decoder_handles_medium_format_sides_above_8192() {
+        const D: u64 = 0xfffc9000;
+        const SRC: u64 = 0x1_0000;
+        const STREAM_AT: u64 = 0x10_0000;
+        const OUT_AT: u64 = 0x20_0000;
+
+        for (width, height) in [(11_648usize, 16usize), (16usize, 8_736usize)] {
+            let mut encoder = Encoder::new("encoder", BASE, 134, 10, Registers::LastWrite).unwrap();
+            let mut h = TestHost {
+                ram: vec![0; 4 * 1024 * 1024],
+                ..TestHost::new()
+            };
+            for _ in 0..TABLE_WORDS {
+                write(&mut encoder, &mut h, BASE + TABLES, 0x0404_0404);
+            }
+            let source: Vec<u8> = (0..width * height / 2)
+                .flat_map(|_| [180u8, 180, 110, 150])
+                .collect();
+            h.ram_write(SRC, &source).unwrap();
+            write(
+                &mut encoder,
+                &mut h,
+                BASE + SIZE,
+                ((height as u32) << 16) | (width as u32),
+            );
+            write(&mut encoder, &mut h, BASE + SOURCE, SRC as u32);
+            write(&mut encoder, &mut h, BASE + DESTINATION, STREAM_AT as u32);
+            write(&mut encoder, &mut h, BASE + LIMIT, 0x8_0000);
+            write(&mut encoder, &mut h, BASE, START);
+            advance(&mut encoder, &mut h, 10);
+            let stream_size = read(&mut encoder, &mut h, BASE + STREAM);
+            assert!(stream_size > 2, "{width}x{height}: {stream_size}");
+
+            let mut decoder = Decoder::new("decoder", D, 135, 5).unwrap();
+            write(&mut decoder, &mut h, D + D_COMMAND, D_INITIALISE);
+            write(&mut decoder, &mut h, D + D_STATUS, D_INITIALISED);
+            write(&mut decoder, &mut h, D + D_STREAM, STREAM_AT as u32);
+            write(&mut decoder, &mut h, D + D_STREAM_SIZE, stream_size as u32);
+            write(&mut decoder, &mut h, D + D_OUTPUT, OUT_AT as u32);
+            write(&mut decoder, &mut h, D + D_LIMIT, 0x10_0000);
+            write(&mut decoder, &mut h, D + D_SCALE, 3); // 1/8 downscale
+            write(&mut decoder, &mut h, D, START);
+            advance(&mut decoder, &mut h, 15);
+
+            assert_eq!(read(&mut decoder, &mut h, D + D_STATUS), u64::from(DONE));
+            let out_w = (width >> 3).next_multiple_of(16);
+            let out_h = height >> 3;
+            let expected_bytes = out_w * 2 * out_h;
+            assert_eq!(
+                read(&mut decoder, &mut h, D + D_END),
+                OUT_AT + expected_bytes as u64
+            );
+            let mut out = vec![0u8; expected_bytes];
+            h.ram_read(OUT_AT, &mut out).unwrap();
+            assert!((i32::from(out[0]) - 180).abs() <= 4);
+            assert!((i32::from(out[2]) - 110).abs() <= 4);
+            assert!((i32::from(out[3]) - 150).abs() <= 4);
+        }
+
+        // Dimensions above MAX_SIDE (16,384) remain refused by the decoder.
+        let mut codec = Codec::default();
+        codec.tables(&[4; 128]).unwrap();
+        let mut body = Vec::new();
+        codec
+            .encode(
+                &vec![128u8; 16_400 * 8 * 2],
+                16_400,
+                8,
+                0,
+                &mut body,
+                4 * 1024 * 1024,
+            )
+            .unwrap();
+        let mut oversized = vec![0xff, 0xd8];
+        oversized.extend_from_slice(&body);
+        assert!(decode(&oversized, MAX_SIDE, MAX_SIDE).is_err());
     }
 
     mod wide {

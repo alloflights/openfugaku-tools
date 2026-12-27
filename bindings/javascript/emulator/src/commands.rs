@@ -208,8 +208,11 @@ impl Session {
         self.core.board.read_physical(address, &mut bytes)?;
         Ok(bytes)
     }
+    /// Record each processor's first entry of each address.
     pub fn watch_pcs(&mut self, addresses: &[u64]) -> Result<(), String> {
-        self.core.board.watch_pcs(addresses)
+        self.core
+            .board
+            .watch_pcs(addresses, fujimod_emulator::board::WatchEntries::First)
     }
     pub fn profile(&self, limit: Option<usize>) -> Result<Profile, String> {
         let limit = limit.unwrap_or(1000);

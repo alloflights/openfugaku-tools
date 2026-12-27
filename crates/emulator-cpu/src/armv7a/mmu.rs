@@ -153,16 +153,15 @@ pub fn short_descriptor_par(
 ) -> u32 {
     match walked {
         Ok(physical) => {
-            let physical = physical as u32;
             let (supersection, descriptor_ns) = match first_level {
                 Some(first) if first & 3 == 1 => (false, first & (1 << 3) != 0),
                 Some(first) => (first & (1 << 18) != 0, first & (1 << 19) != 0),
                 None => (false, false),
             };
             let address = if supersection {
-                (physical & 0xff00_0000) | 2
+                ((physical as u32) & 0xff00_0000) | ((((physical >> 32) & 0xff) as u32) << 16) | 2
             } else {
-                physical & 0xffff_f000
+                (physical as u32) & 0xffff_f000
             };
             address | (u32::from(non_secure || descriptor_ns) << 9)
         }
@@ -203,6 +202,52 @@ mod tests {
             mmu.translate(0x0018_0123, Access::Fetch, false, |a| Ok(read(a)? | 16))
                 .unwrap(),
             Err(13)
+        );
+    }
+
+    #[test]
+    fn supersection_translates_40_bit_physical_address_and_par() {
+        let mmu = Mmu::read(
+            |crn, crm, opc2| {
+                Ok(match (crn, crm, opc2) {
+                    (1, 0, 0) => (1 << 23) | 1,
+                    (2, 0, 0) => 0x4000,
+                    (3, 0, 0) => 1,
+                    _ => 0,
+                })
+            },
+            0x13,
+        )
+        .unwrap();
+
+        // PA 0x1_6b00_0000: PA[31:24]=0x6b, PA[35:32]=0x1 (bits 23:20), PA[39:36]=0x0 (bits 8:5),
+        // supersection bit 18, AP=11 (RW), section descriptor (bits 1:0 = 2).
+        let entry_5gib = 0x6b00_0000 | (1 << 20) | (1 << 18) | (3 << 10) | 2;
+        let va = 0xe700_1234u32;
+        let read_entry = |entry| {
+            move |address| {
+                assert_eq!(address, 0x4000 + ((va >> 20) * 4));
+                Ok(entry)
+            }
+        };
+        let pa = mmu
+            .translate(va, Access::Write, false, read_entry(entry_5gib))
+            .unwrap();
+        assert_eq!(pa, Ok(0x1_6b00_1234));
+        assert_eq!(
+            short_descriptor_par(pa, Some(entry_5gib), false),
+            0x6b01_0002
+        );
+
+        // PA 0x21_6b00_0000: PA[39:36]=0x2 (bits 8:5), PA[35:32]=0x1 (bits 23:20).
+        let entry_40bit = entry_5gib | (2 << 5);
+        let pa40 = mmu
+            .translate(va, Access::Read, false, read_entry(entry_40bit))
+            .unwrap();
+        assert_eq!(pa40, Ok(0x21_6b00_1234));
+        assert_eq!(
+            short_descriptor_par(pa40, Some(entry_40bit), false),
+            0x6b21_0002
         );
     }
 }

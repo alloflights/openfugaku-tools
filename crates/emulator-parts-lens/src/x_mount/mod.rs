@@ -313,7 +313,7 @@ impl Description {
                 "xf35mmf2-r-wr-lens",
                 "XF35mmF2 R WR",
                 "EMX3520",
-                "XLPSA001",
+                "XLSSA001",
                 [35.0, 35.0],
                 [2.0, 2.0, 16.0],
                 false,
@@ -343,7 +343,7 @@ impl Description {
                 "xf23mmf2.8-r-wr-lens",
                 "XF23mmF2.8 R WR",
                 "EMX2328",
-                "XLPSA001",
+                "XLSSA001",
                 [23.0, 23.0],
                 [2.8, 2.8, 16.0],
                 false,
@@ -680,6 +680,18 @@ impl Spec {
             })
             .unwrap_or(1)
             .max(1)
+    }
+
+    /// The widest iris stop at a zoom step, in third stops from the widest of
+    /// the whole zoom range: catalog 6 holds one byte per step at configuration
+    /// 0x7222c8. It is 0 at every step of a prime or a constant-aperture zoom.
+    pub fn widest_stop(&self, zoom_step: u8) -> u8 {
+        self.catalogs
+            .iter()
+            .find(|catalog| catalog.selector == 6)
+            .and_then(|catalog| catalog.data.get(0x2c8 + usize::from(zoom_step)).copied())
+            .unwrap_or(0)
+            .min(self.motion.aperture.max as u8)
     }
 
     /// The blur circle of a defocus of the whole focus travel, in micrometres,

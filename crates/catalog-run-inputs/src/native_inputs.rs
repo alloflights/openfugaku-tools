@@ -2,6 +2,22 @@
 //! Physical windows, IRQ wiring and device dependencies belong to the body's construction.
 use serde::{Deserialize, Serialize};
 
+/// Optional completion behavior for a register block's job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(target_os = "emscripten")),
+    derive(tsify::Tsify),
+    tsify(hashmap_as_object, missing_as_null)
+)]
+pub enum RegisterJobCompletion {
+    /// Clear the start strobe when setting the status bit.
+    ClearStartOnStatus,
+    /// Clear the start bit and leave the interrupt asserted for an external reset.
+    HoldIrqUntilReset,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", deny_unknown_fields)]

@@ -2,10 +2,11 @@
 //!
 //! The firmware enters REC before it draws the shooting screen, and live view
 //! keeps redrawing it, so a frame sequence never settles. The camera is at REC
-//! once the located UI mode and system mode hold their REC values with no
-//! pending mode change and no open menu, the stock code is intact, and a drawn
-//! screen (more than one color) has been scanned out while that has held for
-//! the firmware's settle time. The host reads these words and frames; it
+//! once the located UI mode and system mode hold their REC values (a system mode
+//! recorded as 1 or 3 stands for both, see `rec_observation`) with no pending
+//! mode change and no open menu, the stock code is intact, and a drawn screen
+//! (more than one color) has been scanned out while that has held for the
+//! firmware's settle time. The host reads these words and frames; it
 //! writes and substitutes nothing.
 use crate::RecReport;
 use crate::rec_observation::{at_rec, drawn, read};
@@ -49,6 +50,11 @@ impl Observer {
         if self.held_since.is_some() && drawn(rgba) {
             self.drawn_output = Some(self.drawn_output.map_or(output, |prior| prior.min(output)));
         }
+    }
+
+    /// Whether the camera has held REC long enough to want its next frame.
+    pub(crate) fn wants_frames(&self) -> bool {
+        self.held_since.is_some()
     }
 
     fn settled_output(&self, now: u64, settle: u64) -> Option<usize> {
@@ -133,6 +139,9 @@ pub fn to_rec(
         // Keep the latest image for passive status, screenshots and checkpoints.
         if observer.drawn_output.is_none() {
             session.board.take_frames();
+        }
+        if observer.wants_frames() {
+            session.board.request_scanouts();
         }
         let advanced = limits.step(session, quantum, None, Some(now.saturating_add(window)))?;
         for frame in session.board.display_frames() {

@@ -40,7 +40,7 @@
         ]
       },
       "gpio_input": {
-        "basis": "Every button the X-T3 body declares on an active-low GPIO pad reads released (pin high): shutter S1 and S2 (port 0 bits 0 and 1), the rear command dial push (port 0 bit 13), Fn1 (port 0 bit 14), the front command dial push (port 2 bit 2) and Fn2 (port 2 bit 13). The dial and button pads used to read 0, so in emulation the firmware saw the rear dial pushed from power-on and a rear-dial step opened the magnified view (focus check) instead of only changing the shutter speed. The other bits are 0 as before; they are not measured on an X-T3.",
+        "basis": "Every button the X-T3 body declares on an active-low GPIO pad reads released (pin high): shutter S1 and S2 (port 0 bits 0 and 1), the rear command dial push (port 0 bit 13), Fn1 (port 0 bit 14), the front command dial push (port 2 bit 2) and Fn2 (port 2 bit 13). The dial and button pads used to read 0, so in emulation the firmware saw the rear dial pushed from power-on and a rear-dial step opened the magnified view (focus check) instead of only changing the shutter speed. Port 10 bit 8 (256 = 0x100, active low, as on the X-T4) is the SD card slot 2 card-detect input and reads high to match the empty second SD host (sd-host-1, present: false). The other bits are 0 as before; they are not measured on an X-T3.",
         "levels": [
           24579,
           0,
@@ -50,9 +50,9 @@
           0,
           0,
           0,
+          96,
           0,
-          0,
-          0,
+          256,
           0,
           0,
           0,
@@ -191,6 +191,12 @@
             "port": 15,
             "pin": 1,
             "line": 166,
+            "active_high": true
+          },
+          {
+            "port": 0,
+            "pin": 11,
+            "line": 162,
             "active_high": true
           }
         ]
@@ -714,6 +720,8 @@
             ],
             "input_ready_irq": 153,
             "ticks_per_second": 54000000,
+            "width": 720,
+            "height": 480,
             "basis": "Touch chip of X-T3 5.11 at seven-bit address 0x55 with 16-bit register addresses, high byte first. The writable registers are the 30 start-up configuration registers 0x1c02..0x1cd0 plus the mode register 0x1c00 (2 enables reports) and 0x1c08. The eleven-byte two-contact report starts at register 0, the heartbeat counter is register 0x1c06, and the input-ready edge is interrupt line 153. Contact IDs 1 and 2 and the 54 MHz virtual timebase are declared, not measured."
           }
         }
@@ -746,7 +754,14 @@
               "6": 0
             },
             "rtc_basis": "Explicit unset RTC: control32=0 (stopped), low/high seconds34/35=0. 10a3398 stops32, loads34/35, then starts32 with0x8000;10a3344 reads a stable low/high pair. After a guest start the counter advances from guest ticks at the declared54MHz timebase. Counter writes while running and unsupported alarm interrupts refuse; no software date globals are supplied.",
-            "rtc_ticks_per_second": 54000000
+            "rtc_ticks_per_second": 54000000,
+            "power_switch": {
+              "basis": "Power-controller input register 0 bit 10 is 0 when the X-T3 power switch is ON and 1 when OFF.",
+              "register": 0,
+              "mask": 1024,
+              "on": 0,
+              "off": 1024
+            }
           }
         },
         "2": {
@@ -1185,12 +1200,62 @@
       ]
     },
     {
+      "id": "xt3-key-ladder-1",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 1
+        }
+      ]
+    },
+    {
+      "id": "xt3-key-ladder-2",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 2
+        }
+      ]
+    },
+    {
       "id": "xt3-key-ladder-3",
       "kind": "control",
       "signals": [
         {
           "kind": "adc",
           "channel": 3
+        }
+      ]
+    },
+    {
+      "id": "xt3-key-ladder-5",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 5
+        }
+      ]
+    },
+    {
+      "id": "xt3-key-ladder-6",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 6
+        }
+      ]
+    },
+    {
+      "id": "xt3-key-ladder-7",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "adc",
+          "channel": 7
         }
       ]
     },
@@ -1268,6 +1333,30 @@
           "kind": "gpio",
           "port": 2,
           "pin": 13,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "xt3-delete-button",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 8,
+          "pin": 5,
+          "active_level": false
+        }
+      ]
+    },
+    {
+      "id": "xt3-playback-button",
+      "kind": "control",
+      "signals": [
+        {
+          "kind": "gpio",
+          "port": 8,
+          "pin": 6,
           "active_level": false
         }
       ]

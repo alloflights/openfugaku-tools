@@ -37,6 +37,62 @@ pub const XTRANS: [[u8; 6]; 6] = [
     [1, 1, 2, 1, 1, 0],
     [1, 1, 0, 1, 1, 2],
 ];
+/// Standard 2x2 Bayer RGGB color sites: 0 red, 1 green, 2 blue.
+pub const BAYER_RGGB: [[u8; 2]; 2] = [[0, 1], [1, 2]];
+
+/// Color filter array mosaic pattern of a sensor readout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cfa {
+    /// Fujifilm X-Trans 6x6 color filter array.
+    #[default]
+    XTrans,
+    /// Standard 2x2 Bayer RGGB color filter array (row 0: R G, row 1: G B).
+    BayerRggb,
+}
+
+impl Cfa {
+    /// Tile period in samples along each axis (6 for X-Trans, 2 for Bayer).
+    pub const fn tile_size(self) -> usize {
+        match self {
+            Self::XTrans => 6,
+            Self::BayerRggb => 2,
+        }
+    }
+
+    /// Color channel (0 = red, 1 = green, 2 = blue) at `(line, column)`.
+    pub const fn color(self, line: usize, column: usize) -> u8 {
+        match self {
+            Self::XTrans => XTRANS[line % 6][column % 6],
+            Self::BayerRggb => BAYER_RGGB[line % 2][column % 2],
+        }
+    }
+
+    /// Human-readable label for diagnostics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::XTrans => "X-Trans",
+            Self::BayerRggb => "Bayer RGGB",
+        }
+    }
+
+    /// `(line, sample)` offset of the nearest site of each color (R, G, B) from `(line, column)`.
+    pub fn nearest_offsets(self, line: usize, column: usize) -> [(i64, i64); 3] {
+        match self {
+            Self::XTrans => nearest()[line % 6][column % 6],
+            Self::BayerRggb => nearest_bayer()[line % 2][column % 2],
+        }
+    }
+
+    /// Samples contributed to AE plane `plane` (0 = R, 1 = Gr, 2 = B, 3 = Gb) of a cell with
+    /// `area` samples.
+    pub const fn ae_plane_samples(self, area: u32, plane: usize) -> u32 {
+        match self {
+            Self::XTrans => area * [2, 5, 2, 5][plane] / 9,
+            Self::BayerRggb => area / 4,
+        }
+    }
+}
 /// Tile site (line, sample) of the first sample of an X-T5 RAF payload, and of the sensor
 /// frame it is cut from. The X-T5 4.31 RAF strip is 7872 x 5196 little-endian 16-bit samples;
 /// the payload (the RIFP RAW-to-RAW copy of the sensor frame from sample 24 of line 66, 7752 x
@@ -229,26 +285,64 @@ fn nearest() -> &'static [[[(i64, i64); 3]; 6]; 6] {
     })
 }
 
+/// (line, sample) offset of the nearest site of each color from each site of the 2x2 Bayer RGGB tile.
+fn nearest_bayer() -> &'static [[[(i64, i64); 3]; 2]; 2] {
+    static OFFSETS: OnceLock<[[[(i64, i64); 3]; 2]; 2]> = OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        let mut offsets = [[[(0, 0); 3]; 2]; 2];
+        for (y, row) in offsets.iter_mut().enumerate() {
+            for (x, site) in row.iter_mut().enumerate() {
+                for (color, offset) in site.iter_mut().enumerate() {
+                    let mut best = (i64::MAX, 0, 0);
+                    for dy in -1i64..=1 {
+                        for dx in -1i64..=1 {
+                            let (sy, sx) =
+                                ((y as i64 + dy).rem_euclid(2), (x as i64 + dx).rem_euclid(2));
+                            if usize::from(BAYER_RGGB[sy as usize][sx as usize]) == color {
+                                best = best.min((dy * dy + dx * dx, dy, dx));
+                            }
+                        }
+                    }
+                    *offset = (best.1, best.2);
+                }
+            }
+        }
+        offsets
+    })
+}
+
 /// Line `line` of a mosaic whose first sample is tile site (0, 0): `rgb` holds `width` sRGB
 /// pixels (3 bytes each), `out` receives `width` little-endian 16-bit samples.
 pub fn mosaic_line(rgb: &[u8], line: usize, out: &mut [u8]) {
     let lut = response();
-    mosaic_line_sites(rgb, (line, 0), out, |_, v| lut[usize::from(v)]);
+    mosaic_line_sites(Cfa::XTrans, rgb, (line, 0), out, |_, v| lut[usize::from(v)]);
 }
 
 /// [`mosaic_line`] with a response's samples (`lut`, [`Response::mosaic_lut`]) and whose first
 /// sample is tile site `site` (line, sample).
 pub fn mosaic_line_with(rgb: &[u8], site: (usize, usize), out: &mut [u8], lut: &MosaicLut) {
-    mosaic_line_sites(rgb, site, out, |c, v| lut.0[c][usize::from(v)]);
+    mosaic_line_cfa(Cfa::XTrans, rgb, site, out, lut);
+}
+
+/// Sample one sRGB picture line through color filter array `cfa` with `lut`, starting at tile
+/// site `site` (line, sample).
+pub fn mosaic_line_cfa(
+    cfa: Cfa,
+    rgb: &[u8],
+    site: (usize, usize),
+    out: &mut [u8],
+    lut: &MosaicLut,
+) {
+    mosaic_line_sites(cfa, rgb, site, out, |c, v| lut.0[c][usize::from(v)]);
 }
 
 fn mosaic_line_sites(
+    cfa: Cfa,
     rgb: &[u8],
     (line, column): (usize, usize),
     out: &mut [u8],
     sample: impl Fn(usize, u8) -> u16,
 ) {
-    let sites = &XTRANS[line % 6];
     for (x, (container, pixel)) in out
         .as_chunks_mut::<2>()
         .0
@@ -256,8 +350,77 @@ fn mosaic_line_sites(
         .zip(rgb.as_chunks::<3>().0)
         .enumerate()
     {
-        let c = usize::from(sites[(x + column) % 6]);
+        let c = usize::from(cfa.color(line, x + column));
         *container = sample(c, pixel[c]).to_le_bytes();
+    }
+}
+
+/// Geometry and sensor parameters for writing a mosaicked [`crate::frame::Scene`] to guest RAM.
+#[derive(Clone, Copy, Debug)]
+pub struct MosaicFrame {
+    pub address: u64,
+    pub pitch: u64,
+    pub width: u32,
+    pub lines: u32,
+    pub packed12: bool,
+    pub optical_black: (u32, u32),
+    pub response: Response,
+    pub cfa: Cfa,
+    /// Write lines `y % step == phase` (`(1, 0)` writes every line).
+    pub interleave: (usize, usize),
+    /// When true, line `y` lands at row `y / step` (interleaved fields); otherwise at row `y`.
+    pub compact: bool,
+}
+
+impl MosaicFrame {
+    /// Write `scene` into guest RAM according to this frame layout, returning the optical-black
+    /// margins `(left, top)` used.
+    pub fn write(
+        self,
+        cx: &mut fujimod_emulator_devices::Cx<'_>,
+        scene: &crate::frame::Scene,
+    ) -> Result<(usize, usize), String> {
+        let (step, phase) = self.interleave;
+        let lut = self.response.mosaic_lut();
+        let (left, top) = match self.optical_black {
+            (l, t) if !self.packed12 && self.width > 2 * l && self.lines > 2 * t => {
+                (l as usize, t as usize)
+            }
+            _ => (0, 0),
+        };
+        let line_addr =
+            |y: usize| self.address + self.pitch * (if self.compact { y / step } else { y }) as u64;
+        let mut samples = BLACK.to_le_bytes().repeat(self.width as usize);
+        for y in (phase..top).step_by(step) {
+            cx.ram_write(line_addr(y), &samples)?;
+        }
+        let mut packed = vec![
+            0u8;
+            if self.packed12 {
+                packed12_bytes(self.width as usize)
+            } else {
+                0
+            }
+        ];
+        crate::frame::render_rgb_lines(
+            scene,
+            self.width as usize - left,
+            self.lines as usize - top,
+            |y, rgb| {
+                let y = y + top;
+                if y % step != phase {
+                    return Ok(());
+                }
+                mosaic_line_cfa(self.cfa, rgb, (y, left), &mut samples[2 * left..], &lut);
+                if self.packed12 {
+                    pack12_line(&samples, &mut packed);
+                    cx.ram_write(line_addr(y), &packed)
+                } else {
+                    cx.ram_write(line_addr(y), &samples)
+                }
+            },
+        )?;
+        Ok((left, top))
     }
 }
 
@@ -311,7 +474,7 @@ fn byte(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// A window of X-Trans samples: `lines` lines of `width` samples, `pitch` bytes apart, whose
+/// A window of CFA mosaic samples: `lines` lines of `width` samples, `pitch` bytes apart, whose
 /// first sample is tile site `phase` (line, sample). Samples are 14-bit values in little-endian
 /// 16-bit containers ([`Raw::new`]) or packed 12-bit ([`Raw::packed12`], scaled to 14 bits).
 pub struct Raw<'a> {
@@ -320,6 +483,7 @@ pub struct Raw<'a> {
     width: usize,
     lines: usize,
     phase: (usize, usize),
+    cfa: Cfa,
     packed12: bool,
     /// The sRGB byte of each sample for each colour ([`Raw::with_response`]); `None` is the
     /// declared law's.
@@ -327,20 +491,24 @@ pub struct Raw<'a> {
 }
 
 impl<'a> Raw<'a> {
+    /// A window of 16-bit samples for color filter array `cfa`.
     pub fn new(
         bytes: &'a [u8],
         pitch: usize,
         width: usize,
         lines: usize,
         phase: (usize, usize),
+        cfa: Cfa,
     ) -> Result<Self, String> {
-        if lines < 6
-            || width < 6
+        let min_tile = cfa.tile_size();
+        if lines < min_tile
+            || width < min_tile
             || pitch < 2 * width
             || bytes.len() < pitch * (lines - 1) + 2 * width
         {
             return Err(format!(
-                "X-Trans RAW window {width}x{lines} pitch {pitch} ({} bytes) is not developable",
+                "{} RAW window {width}x{lines} pitch {pitch} ({} bytes) is not developable",
+                cfa.label(),
                 bytes.len()
             ));
         }
@@ -350,22 +518,31 @@ impl<'a> Raw<'a> {
             width,
             lines,
             phase,
+            cfa,
             packed12: false,
             inverse: None,
         })
     }
-    /// A window of packed 12-bit samples ([`pack12_line`]); otherwise as [`Raw::new`].
+    /// A window of packed 12-bit samples ([`pack12_line`]) for color filter array `cfa`;
+    /// otherwise as [`Raw::new`].
     pub fn packed12(
         bytes: &'a [u8],
         pitch: usize,
         width: usize,
         lines: usize,
         phase: (usize, usize),
+        cfa: Cfa,
     ) -> Result<Self, String> {
+        let min_tile = cfa.tile_size();
         let line = packed12_bytes(width);
-        if lines < 6 || width < 6 || pitch < line || bytes.len() < pitch * (lines - 1) + line {
+        if lines < min_tile
+            || width < min_tile
+            || pitch < line
+            || bytes.len() < pitch * (lines - 1) + line
+        {
             return Err(format!(
-                "packed 12-bit X-Trans RAW window {width}x{lines} pitch {pitch} ({} bytes) is not developable",
+                "packed 12-bit {} RAW window {width}x{lines} pitch {pitch} ({} bytes) is not developable",
+                cfa.label(),
                 bytes.len()
             ));
         }
@@ -375,6 +552,7 @@ impl<'a> Raw<'a> {
             width,
             lines,
             phase,
+            cfa,
             packed12: true,
             inverse: None,
         })
@@ -397,11 +575,12 @@ impl<'a> Raw<'a> {
     }
     fn sample(&self, y: i64, x: i64) -> u16 {
         // Extend by whole tiles so border sites keep their color.
+        let tile = self.cfa.tile_size() as i64;
         let fold = |v: i64, n: usize| {
             if v < 0 {
-                v + 6
+                v + tile
             } else if v >= n as i64 {
-                v - 6
+                v - tile
             } else {
                 v
             }
@@ -413,15 +592,18 @@ impl<'a> Raw<'a> {
         let i = y * self.pitch + 2 * x;
         u16::from_le_bytes([self.bytes[i], self.bytes[i + 1]])
     }
+    fn nearest_offsets(&self, x: usize, y: usize) -> [(i64, i64); 3] {
+        self.cfa.nearest_offsets(y + self.phase.0, x + self.phase.1)
+    }
     /// The samples of the nearest site of each color (red, green, blue) of the pixel at
     /// sample `x` of line `y`.
     pub fn sites(&self, x: usize, y: usize) -> [u16; 3] {
-        let site = &nearest()[(y + self.phase.0) % 6][(x + self.phase.1) % 6];
+        let site = self.nearest_offsets(x, y);
         [0, 1, 2].map(|c| self.sample(y as i64 + site[c].0, x as i64 + site[c].1))
     }
     /// sRGB of the pixel at sample `x` of line `y`, from the nearest site of each color.
     pub fn rgb(&self, x: usize, y: usize) -> [u8; 3] {
-        let site = &nearest()[(y + self.phase.0) % 6][(x + self.phase.1) % 6];
+        let site = self.nearest_offsets(x, y);
         let neutral = inverse_response();
         [0, 1, 2].map(|c| {
             let inverse = self.inverse.as_ref().map_or(neutral, |lut| &lut[c][..]);
@@ -476,7 +658,7 @@ mod tests {
             u16::from_le_bytes([bytes[pitch], bytes[pitch + 1]]),
             response()[100]
         );
-        let raw = Raw::new(&bytes, pitch, width, lines, (0, 0)).unwrap();
+        let raw = Raw::new(&bytes, pitch, width, lines, (0, 0), Cfa::XTrans).unwrap();
         for y in 0..lines {
             for x in 0..width {
                 assert_eq!(raw.rgb(x, y), colour, "pixel ({x}, {y})");
@@ -509,13 +691,90 @@ mod tests {
                 &mut bytes[y * pitch..y * pitch + packed12_bytes(width)],
             );
         }
-        let raw = Raw::packed12(&bytes, pitch, width, lines, (0, 0)).unwrap();
+        let raw = Raw::packed12(&bytes, pitch, width, lines, (0, 0), Cfa::XTrans).unwrap();
         for y in 0..lines {
             for x in 0..width {
                 assert_eq!(raw.rgb(x, y), colour, "pixel ({x}, {y})");
             }
         }
-        assert!(Raw::packed12(&bytes, 35, width, lines, (0, 0)).is_err());
+        assert!(Raw::packed12(&bytes, 35, width, lines, (0, 0), Cfa::XTrans).is_err());
+    }
+
+    #[test]
+    fn bayer_rggb_mosaic_and_development_round_trip_16bit_and_packed12() {
+        let (width, lines, pitch) = (16, 8, 40);
+        let colour = [210u8, 120, 45];
+        let rgb = colour.repeat(width);
+        let lut = Response::NEUTRAL.mosaic_lut();
+
+        // 16-bit Bayer RGGB: (0,0)=R, (0,1)=G, (1,0)=G, (1,1)=B, repeating every 2x2.
+        let mut bytes = vec![0u8; pitch * lines];
+        for y in 0..lines {
+            mosaic_line_cfa(
+                Cfa::BayerRggb,
+                &rgb,
+                (y, 0),
+                &mut bytes[y * pitch..y * pitch + 2 * width],
+                &lut,
+            );
+        }
+        let sample_at = |x: usize, y: usize| {
+            let i = y * pitch + 2 * x;
+            u16::from_le_bytes([bytes[i], bytes[i + 1]])
+        };
+        assert_eq!(sample_at(0, 0), lut.0[0][210]);
+        assert_eq!(sample_at(1, 0), lut.0[1][120]);
+        assert_eq!(sample_at(0, 1), lut.0[1][120]);
+        assert_eq!(sample_at(1, 1), lut.0[2][45]);
+        assert_eq!(sample_at(2, 0), lut.0[0][210]);
+        assert_eq!(sample_at(3, 1), lut.0[2][45]);
+
+        let raw = Raw::new(&bytes, pitch, width, lines, (0, 0), Cfa::BayerRggb).unwrap();
+        for y in 0..lines {
+            for x in 0..width {
+                assert_eq!(raw.rgb(x, y), colour, "16-bit bayer pixel ({x}, {y})");
+            }
+        }
+        let line = develop_422_line(&raw, 3, 8, |x| x);
+        let [yy, cb, cr] = ycbcr_jfif(colour).map(byte);
+        assert_eq!(line, [yy, yy, cb, cr].repeat(4));
+
+        // Sub-crops at non-zero phases (GRBG, GBRG, BGGR) preserve exact colors.
+        for phase in [(0, 1), (1, 0), (1, 1)] {
+            let mut phased = vec![0u8; pitch * lines];
+            for y in 0..lines {
+                mosaic_line_cfa(
+                    Cfa::BayerRggb,
+                    &rgb,
+                    (y + phase.0, phase.1),
+                    &mut phased[y * pitch..y * pitch + 2 * width],
+                    &lut,
+                );
+            }
+            let raw_phased = Raw::new(&phased, pitch, width, lines, phase, Cfa::BayerRggb).unwrap();
+            for y in 0..lines {
+                for x in 0..width {
+                    assert_eq!(raw_phased.rgb(x, y), colour, "phase {phase:?} ({x}, {y})");
+                }
+            }
+        }
+
+        // Packed 12-bit Bayer RGGB round-trip.
+        let p12_pitch = packed12_bytes(width) + 4;
+        let (mut samples, mut p12) = (vec![0u8; 2 * width], vec![0u8; p12_pitch * lines]);
+        for y in 0..lines {
+            mosaic_line_cfa(Cfa::BayerRggb, &rgb, (y, 0), &mut samples, &lut);
+            pack12_line(
+                &samples,
+                &mut p12[y * p12_pitch..y * p12_pitch + packed12_bytes(width)],
+            );
+        }
+        let raw12 = Raw::packed12(&p12, p12_pitch, width, lines, (0, 0), Cfa::BayerRggb).unwrap();
+        for y in 0..lines {
+            for x in 0..width {
+                assert_eq!(raw12.rgb(x, y), colour, "packed12 bayer ({x}, {y})");
+            }
+        }
     }
 
     #[test]
@@ -604,7 +863,7 @@ mod tests {
         assert_eq!(at(0, 2), lut.0[0][200]);
         assert_eq!(at(1, 0), lut.0[0][200]);
         assert!(at(0, 0) < 7680 + BLACK);
-        let raw = Raw::new(&bytes, pitch, width, lines, (2, 3))
+        let raw = Raw::new(&bytes, pitch, width, lines, (2, 3), Cfa::XTrans)
             .unwrap()
             .with_response(response);
         for y in 0..lines {
@@ -620,7 +879,7 @@ mod tests {
 
     #[test]
     fn a_short_window_refuses() {
-        assert!(Raw::new(&[0; 71], 12, 6, 6, (0, 0)).is_err());
-        assert!(Raw::new(&[0; 200], 10, 6, 6, (0, 0)).is_err());
+        assert!(Raw::new(&[0; 71], 12, 6, 6, (0, 0), Cfa::XTrans).is_err());
+        assert!(Raw::new(&[0; 200], 10, 6, 6, (0, 0), Cfa::XTrans).is_err());
     }
 }

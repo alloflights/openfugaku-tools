@@ -186,7 +186,9 @@ pub(super) fn board_mode(mode: bus::Mode) -> Board {
     board
         .write_memory(1, 0x70000000, b"private second core")
         .unwrap();
-    board.watch_pcs(&[0x1008, 0x1100]).unwrap();
+    board
+        .watch_pcs(&[0x1008, 0x1100], WatchEntries::First)
+        .unwrap();
     board
 }
 #[test]
@@ -228,7 +230,7 @@ fn a_pc_witness_stays_in_front_of_later_hooks_when_earlier_ones_leave() {
         .install_discovery_callee_stubs(&[stub("earlier", 0x1120)])
         .unwrap();
     let earlier = *board.hooks.last().unwrap();
-    board.watch_pcs(&[0x1010]).unwrap();
+    board.watch_pcs(&[0x1010], WatchEntries::First).unwrap();
     board
         .install_discovery_callee_stubs(&[stub("later", 0x1200)])
         .unwrap();

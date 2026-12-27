@@ -668,6 +668,78 @@ fn aperture_ring_changes_raise_status_until_the_ring_is_read() {
     .unwrap();
     restored.restore_checkpoint(&saved).unwrap();
     assert_eq!(restored.aperture_ring(), 7);
+    // Powering the lens off (e.g. entering playback) and back on raises the
+    // aperture-ring status bit again so the body re-reads the manual stop.
+    port.tick(time + MS, off());
+    time += 2 * MS;
+    powered(&port, &mut time);
+    assert_eq!(
+        request(&mut port, family::STATUS, 0, &mut time).unwrap() & 0x10,
+        0x10
+    );
+    assert_eq!(
+        request(&mut port, family::APERTURE_RING, 0, &mut time).unwrap(),
+        7
+    );
+    assert_eq!(
+        request(&mut port, family::STATUS, 0, &mut time).unwrap() & 0x10,
+        0
+    );
+}
+
+#[test]
+fn the_ring_and_the_iris_stop_at_the_widest_aperture_of_the_zoom_step() {
+    let mut time = 0;
+    let mut port = started(&mut time);
+    let read = |port: &mut Port, time: &mut u64| {
+        let changed = request(port, family::STATUS, 0, time).unwrap() & 0x10 != 0;
+        let ring = request(port, family::APERTURE_RING, 0, time).unwrap();
+        let iris = request(port, family::APERTURE_STATE, 0, time).unwrap() >> 6;
+        (changed, ring, iris)
+    };
+    read(&mut port, &mut time);
+    // F2.8 and an open iris at every step of the XF18-55: F2.8, 3.2, 3.6, 4.
+    port.set_aperture_ring(28).unwrap();
+    assert_eq!(read(&mut port, &mut time), (true, 1, 0));
+    for (step, widest, changed) in [
+        (1, 0, false),
+        (2, 1, true),
+        (3, 1, false),
+        (4, 2, true),
+        (7, 3, true),
+        (0, 0, true),
+    ] {
+        port.set_zoom_step(step).unwrap();
+        assert_eq!(
+            read(&mut port, &mut time),
+            (changed, widest + 1, widest),
+            "step {step}"
+        );
+        assert_eq!(port.aperture_ring(), 1, "the ring itself did not move");
+    }
+    // At the long end the iris opens to F4 and no further.
+    port.set_zoom_step(7).unwrap();
+    request(&mut port, family::APERTURE_DRIVE, 0x7000, &mut time).unwrap();
+    time += 20 * MS;
+    assert_eq!(port.aperture(time), (3, 3));
+    // A smaller stop and A are the same at every step.
+    for (f_tenths, stop) in [(56, 7), (0, 0)] {
+        port.set_aperture_ring(f_tenths).unwrap();
+        for step in [0, 7] {
+            port.set_zoom_step(step).unwrap();
+            assert_eq!(read(&mut port, &mut time).1, stop);
+        }
+    }
+}
+
+#[test]
+fn a_prime_and_a_constant_zoom_open_fully_at_every_step() {
+    for name in ["xf23", "prime", "xf16-80"] {
+        let spec = Spec::preset(name).unwrap();
+        for step in 0..spec.zoom_steps() {
+            assert_eq!(spec.widest_stop(step), 0, "{name} step {step}");
+        }
+    }
 }
 
 #[test]
@@ -1497,11 +1569,8 @@ fn a_captured_lens_holds_the_35mm_equivalent_table_the_generator_writes() {
 
 #[test]
 fn zoom_state_answers_the_zoom_ring_step_in_the_low_byte() {
-    // XP5 and XP4 bodies load the reply payload as a little-endian halfword:
-    // X-M5 1.30 0x01685c48 takes the aperture stop from its high byte (reply
-    // +5) and the fraction from its low byte (+4). The zoom getter takes the
-    // integer step from +4 and the signed fraction from +5, so the step is the
-    // low byte and the fraction, zero on a resting ring, the high byte.
+    // The layout the X-Processor 4 connector declares: the step in the low byte
+    // and the fraction, zero on a resting ring, in the high byte.
     let mut time = 0;
     let mut port = started(&mut time);
     time = 22 * MS;
@@ -1526,9 +1595,8 @@ fn zoom_state_answers_the_zoom_ring_step_in_the_low_byte() {
 
 #[test]
 fn zoom_state_uses_the_body_declared_layout() {
-    // XP5 and XP4 bodies take the step from the reply's low byte; the X-E2S
-    // 1.11 takes it from the high byte and keeps step 0 when the step is in
-    // the low byte.
+    // XP5 bodies and the X-E2S 1.11 take the step from the reply's high byte;
+    // the X-E2S keeps step 0 when the step is in the low byte.
     for (layout, expected) in [
         (ZoomStateLayout::StepLowByte, 5),
         (ZoomStateLayout::StepHighByte, 5 << 8),
@@ -1553,6 +1621,68 @@ fn zoom_state_uses_the_body_declared_layout() {
             "{layout:?}"
         );
     }
+}
+
+#[test]
+fn the_zoom_pulse_request_is_not_answered_with_the_zoom_step() {
+    // X-Processor 5 bodies send ZOOM_STATE with payload 0x0001 for the step and
+    // 0x8001 for the zoom drive's position (X-S20 3.30 0x013f5cec, 0x013f5d30).
+    let port = |name: &str, layout, time: &mut u64| {
+        let port = started_with(
+            Port::with_timing(
+                Spec::preset(name).unwrap(),
+                timing(),
+                ApertureStateLayout::StopByte,
+                layout,
+                TPS,
+            )
+            .unwrap(),
+            time,
+        );
+        *time = 22 * MS;
+        port
+    };
+    let mut time = 0;
+    let mut zoom = port("xf18-55", ZoomStateLayout::StepHighByte, &mut time);
+    zoom.set_zoom_step(5).unwrap();
+    assert_eq!(
+        request(&mut zoom, family::ZOOM_STATE, 0x0001, &mut time).unwrap(),
+        5 << 8
+    );
+    let error = request(&mut zoom, family::ZOOM_STATE, 0x8001, &mut time).unwrap_err();
+    assert!(
+        error.contains("does not model request family 0x024 payload 0x8001"),
+        "{error}"
+    );
+    // In discovery mode it is answered and logged like any unmodeled request,
+    // and leaves the ring's changed flag for the step request.
+    let mut time = 0;
+    let mut zoom = port("xf18-55", ZoomStateLayout::StepHighByte, &mut time);
+    zoom.set_discovery(true);
+    zoom.set_zoom_step(5).unwrap();
+    assert_eq!(
+        request(&mut zoom, family::ZOOM_STATE, 0x8001, &mut time).unwrap(),
+        0
+    );
+    assert_eq!(
+        request(&mut zoom, family::STATUS, 0, &mut time).unwrap() & 0x20,
+        0x20
+    );
+    // A prime has no zoom travel: its position stays 0.
+    let mut time = 0;
+    let mut prime = port("prime", ZoomStateLayout::StepHighByte, &mut time);
+    assert_eq!(
+        request(&mut prime, family::ZOOM_STATE, 0x8001, &mut time).unwrap(),
+        0
+    );
+    // The X-Processor 4 layout keeps answering with the step.
+    let mut time = 0;
+    let mut zoom = port("xf18-55", ZoomStateLayout::StepLowByte, &mut time);
+    zoom.set_zoom_step(5).unwrap();
+    assert_eq!(
+        request(&mut zoom, family::ZOOM_STATE, 0x8001, &mut time).unwrap(),
+        5
+    );
 }
 
 #[test]
@@ -1887,12 +2017,20 @@ fn catalog_lenses_load_and_invented_records_match_the_generator() {
             && description.id != "xf23mmf1.4-r-lens"
             && description.id != "xf50mmf1.0-r-wr-lens"
             && description.id != "xc16-50-lens"
+            && description.id != "xf70-300-lens"
         {
             continue;
         }
         seen += 1;
         let loaded = Spec::load(&directory).unwrap();
         if description.source == Source::Invented {
+            let class = &description.identity.as_ref().unwrap().class_code;
+            let kind = if description.optics.focal_mm[0] == description.optics.focal_mm[1] {
+                'S'
+            } else {
+                'Z'
+            };
+            assert_eq!(class.chars().nth(2), Some(kind), "{}", description.id);
             let (identification, extended, catalogs) = records::generate(
                 description.identity.as_ref().unwrap(),
                 &description.optics,
@@ -1928,7 +2066,7 @@ fn catalog_lenses_load_and_invented_records_match_the_generator() {
             }
         }
     }
-    assert_eq!(seen, 7);
+    assert_eq!(seen, 8);
 }
 
 fn synthetic_page(seed: u8) -> Vec<u8> {

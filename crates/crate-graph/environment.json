@@ -190,8 +190,7 @@
       "FUJIMOD_VERIFY_SETTLED": 1
     },
     "crates/emulator/src/board/observe.rs": {
-      "FUJIMOD_WATCH_HASH": 1,
-      "XT5_WATCH_ALL": 1
+      "FUJIMOD_WATCH_HASH": 1
     },
     "crates/usb-proxy/src/client.rs": {
       "FUJIMOD_USB_PROXY_REASON": 1

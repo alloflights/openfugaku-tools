@@ -68,21 +68,31 @@
 //! destination class 2 (+0x10 bits 5..4) and a second destination plane writes two-plane
 //! 8-bit 4:2:0: Y at +0xe4 / +0xe8, interleaved Cb, Cr at +0xec / +0xf0, both at the pitch
 //! +0xf4 ([`ReszJob::scale_two_plane`]). Its source is the second-plane pair of the source
-//! words, or, with source address 0, the RIFP run that follows it in the queue (below): that
+//! words, or, for an inline start (below), the RIFP run that follows it in the queue: that
 //! run's two-plane inline picture, or its developed RAW lines. X-T5 4.31 FHD recording
 //! programs +0x10 = 0x10000121 (queue bit 28, source class 1, destination class 2), 1920x1080
 //! in, crop and out, steps 0x1000, destination pitch 0x1600 (run93 end state).
 //!
 //! In RCIZ queue mode (0x1486de0 -> 0x13be318) the driver writes only the destination words:
-//! the source is the RIFP inline stream. The recf queue fill 0x2d3a980 takes this mode when bit
+//! the source is the RIFP inline stream. The same queue argument sets +0x10 bit 28
+//! ([`RESZ_QUEUED`]): the configure 0x1486948 stores `queue != 0` (0x14869dc `cmp x1, #0`,
+//! `cset`) as the first field of its parameter block, which the setter 0x13bd494 writes to
+//! bit 28, and the address setter 0x13be318 skips the four source words when its queue
+//! argument is set. The source words therefore keep the last direct start's addresses: after
+//! a still, the ResizeToRecordSize source (X-S20 3.30: 0x7a7be000, second plane 0x7c0f9c00)
+//! is still there when the movie's queued starts come. The model takes every start with bit
+//! 28 as inline, whatever its source words hold [INFERRED: that the block selects its input by
+//! bit 28 follows from the driver never programming a source with it; the bit is not traced
+//! on the hardware]. A start with bit 28 clear and source address 0 is taken as inline too.
+//! The recf queue fill 0x2d3a980 takes this mode when bit
 //! 4 of its mode word is set (0x2d10120); it then queues RESZ first (parameters 0x1487770 at
 //! 0x2d3aa78, checks, 0x1486de0 at 0x2d3ab94: addresses 0x1486d78, START 0x13bd3d4 queued
 //! twice) and only then the RIFP page and the RIFP START (0x2c51a9c at 0x2d3aa04).
 //! recfRecizProcess 0x2d3b2d0 drains that queue (0x2c51f98), waits for the RIFP completion
 //! (event 0x30, 0x2d3b3ac) and then for RESZ (0x1487fb4). Its check at 0x2d3aaa8 ties the RESZ
 //! source lines to the RIFP input lines (RESZ lines = RIFP lines - (0x22 or 6) << shift, a
-//! filter margin). So a start with source address 0 waits for the next RIFP run to end (or the
-//! current one, if one is in progress) and then:
+//! filter margin). So an inline start waits for the next RIFP run to end (or the current one,
+//! if one is in progress) and then:
 //!
 //! * a run with an output address (+0x40 / +0x44): reads that output ([`YcOutput`]) at its pitch;
 //! * a run without one (the X-T5 4.31 drive-mode BKT stills): takes the run's output lines as
@@ -224,9 +234,14 @@ pub struct Layout {
     pub source: u64,
     /// The same for the destination.
     pub output: u64,
-    /// Whether a zero source address reads the RIFP still output (RCIZ inline).
+    /// Whether the block takes the RIFP output inline (RCIZ): a start with +0x10 bit 28
+    /// ([`RESZ_QUEUED`]) or with source address 0 reads it.
     pub inline: bool,
 }
+
+/// RESZ +0x10 bit 28: the start was configured through the RCIZ register queue, which writes
+/// no source words; its source is the RIFP inline stream (see the module notes).
+pub const RESZ_QUEUED: u32 = 1 << 28;
 
 /// RESZ 0xffd0c000.
 pub static RESZ: Layout = Layout {
@@ -278,7 +293,7 @@ pub struct ReszJob {
     inline_stream: bool,
 }
 
-/// What a zero source address reads (RCIZ inline, see the module notes).
+/// What an inline start reads (RCIZ, see the module notes).
 enum Inline {
     /// The last RIFP picture in guest memory, if any.
     Picture(Option<YcPicture>),
@@ -311,9 +326,9 @@ impl ReszPlan {
 
 /// What a start with a two-plane 4:2:0 destination reads.
 enum TwoPlaneSource {
-    /// Its source planes, or, with source address 0, this two-plane RIFP inline picture.
+    /// Its source planes, or, for an inline start, this two-plane RIFP inline picture.
     Picture(Option<YcPicture>),
-    /// With source address 0: the lines of a RIFP RAW run without an output address,
+    /// For an inline start: the lines of a RIFP RAW run without an output address,
     /// (pixels, lines), sampled as the run develops them ([`rifp_into_resz`]).
     Stream(usize, usize),
 }
@@ -381,7 +396,7 @@ impl ReszStream {
 }
 
 impl ReszJob {
-    /// Scale this job's picture; `inline` replaces a zero source address.
+    /// Scale this job's picture; `inline` replaces the source of an inline start.
     pub fn scale(&self, cx: &mut Cx<'_>, inline: Option<YcPicture>) -> Result<(), String> {
         let p = self.plan(Inline::Picture(inline))?;
         let bytes = cx.ram_bytes(p.source, p.pitch * (p.lines - 1) + 2 * p.used)?;
@@ -397,7 +412,7 @@ impl ReszJob {
         )
     }
 
-    /// This inline job (source address 0) fed by a RIFP run whose packed 4:2:2 output of
+    /// This inline job ([`ReszJob::inline_source`]) fed by a RIFP run whose packed 4:2:2 output of
     /// `stream` (pixels, lines) goes straight into RESZ (RCIZ, see the module notes).
     pub fn stream(&self, cx: &mut Cx<'_>, stream: (usize, usize)) -> Result<ReszStream, String> {
         let plan = self.plan(Inline::Stream(stream.0, stream.1))?;
@@ -418,7 +433,7 @@ impl ReszJob {
         let (mut source, mut pitch) = (address(src), word(src + 0x10) as usize);
         let (output, out_pitch) = (address(dst), word(dst + 0x10) as usize);
         let name = self.layout.block;
-        let from_rifp = source == 0;
+        let from_rifp = self.inline_source();
         let mut stream = None;
         match inline {
             Inline::Stream(..) if !from_rifp => {
@@ -555,7 +570,7 @@ impl ReszJob {
     }
 
     /// Whether this job scales the RIFP RAW movie stream: destination class 3 (+0x10 is
-    /// 0x10000131), a zero source address (the inline stream) and a second destination plane, on
+    /// 0x10000131, queued: the inline stream) and a second destination plane, on
     /// a block that takes the stream inline.
     fn class_three_inline(&self) -> bool {
         let word = |o| self.words.get(&o).copied().unwrap_or(0);
@@ -566,16 +581,24 @@ impl ReszJob {
             && (word(dst + 8) & 7 != 0 || word(dst + 0xc) != 0)
     }
 
-    /// Whether the source address words are zero: the source is the RIFP inline stream.
+    /// Whether the source is the RIFP inline stream: a queued start ([`ReszJob::queued`]), or
+    /// source address words that are zero.
     pub fn inline_source(&self) -> bool {
         let word = |o: u64| self.words.get(&o).copied().unwrap_or(0);
         let src = self.layout.source;
-        word(src) & 7 == 0 && word(src + 4) == 0
+        self.queued() || (word(src) & 7 == 0 && word(src + 4) == 0)
+    }
+
+    /// Whether this start on a block that takes the RIFP output inline has +0x10 bit 28
+    /// ([`RESZ_QUEUED`]): its source words were not programmed and are ignored.
+    pub fn queued(&self) -> bool {
+        (self.layout.inline || self.inline_stream)
+            && self.words.get(&0x10).is_some_and(|w| w & RESZ_QUEUED != 0)
     }
 
     /// Scale a two-plane 4:2:0 picture to the two-plane destination, nearest neighbour; the
     /// chroma plane takes the Cb, Cr pair at the chroma site of each output pixel pair.
-    /// `inline` replaces a zero source address (the RIFP inline stream). Returns the log line.
+    /// `inline` replaces the source of an inline start (the RIFP inline stream). Returns the log line.
     pub fn scale_two_plane(
         &self,
         cx: &mut Cx<'_>,
@@ -662,7 +685,7 @@ impl ReszJob {
         let name = self.layout.block;
         let (mut luma, mut chroma, mut pitch) =
             (address(src), address(src + 8), word(src + 0x10) as usize);
-        let from_rifp = luma == 0;
+        let from_rifp = self.inline_source();
         let (width, lines) = size(word(0x14));
         let mut stream = None;
         match source {
@@ -775,11 +798,15 @@ impl ReszJob {
 
 impl ReszJob {
     /// Whether this job reads a two-plane 4:2:0 picture and writes a packed one: source class
-    /// 2 (+0x10 bits 1..0) with a second source plane, and a destination that is not two-plane.
+    /// 2 (+0x10 bits 1..0) with a second source plane, a destination that is not two-plane, and
+    /// source words that were programmed (not a queued start).
     pub fn two_plane_source(&self) -> bool {
         let word = |o: u64| self.words.get(&o).copied().unwrap_or(0);
         let src = self.layout.source;
-        word(0x10) & 3 == 2 && (word(src + 0xc) != 0 || word(src + 8) & 7 != 0) && !self.two_plane()
+        word(0x10) & 3 == 2
+            && (word(src + 0xc) != 0 || word(src + 8) & 7 != 0)
+            && !self.two_plane()
+            && !self.queued()
     }
 
     /// Scale a two-plane 8-bit 4:2:0 source (Y plane and interleaved Cb, Cr plane at one pitch)
@@ -905,13 +932,15 @@ fn pick_422(row: &[u8], shift: usize, origin: usize, crop: usize, line: &mut [u8
 }
 
 /// One RIFP still run (see the module notes) from the words `word` gives; `raw` is the
-/// still channel's last RAW. Returns the picture it wrote.
+/// still channel's last RAW and `default_cfa` is the sensor's declared color filter array
+/// when a RAW-input run has no matching still channel RAW. Returns the picture it wrote.
 pub fn rifp_run(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
 ) -> Result<YcPicture, String> {
-    rifp_run_with_lut(cx, word, raw, None)
+    rifp_run_with_lut(cx, word, raw, default_cfa, None)
 }
 
 /// One RIFP still run with an optional `0xff960000..0xff96d000` film 3D LUT memory.
@@ -919,6 +948,7 @@ pub fn rifp_run_with_lut(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     film_lut: Option<&super::colour::FilmLutMemory>,
 ) -> Result<YcPicture, String> {
     let output = u64::from(word(0x40)) | (u64::from(word(0x44) & 7) << 32);
@@ -927,6 +957,7 @@ pub fn rifp_run_with_lut(
         cx,
         &word,
         raw,
+        default_cfa,
         Some(out_pitch),
         None,
         film_lut,
@@ -1067,15 +1098,16 @@ pub fn rifp_raw_copy(
     } else {
         column / 2
     };
+    let tile = r.cfa.tile_size();
     let phase = (
-        (usize::from(r.phase.0) + (offset / r.pitch) as usize) % 6,
-        (usize::from(r.phase.1) + sample as usize) % 6,
+        (usize::from(r.phase.0) + (offset / r.pitch) as usize) % tile,
+        (usize::from(r.phase.1) + sample as usize) % tile,
     );
     let bytes = cx.ram_bytes(input, pitch * (lines - 1) + line)?;
     let window = if r.packed12 {
-        xtrans::Raw::packed12(&bytes, pitch, width, lines, phase)
+        xtrans::Raw::packed12(&bytes, pitch, width, lines, phase, r.cfa)
     } else {
-        xtrans::Raw::new(&bytes, pitch, width, lines, phase)
+        xtrans::Raw::new(&bytes, pitch, width, lines, phase, r.cfa)
     }
     .map_err(|e| format!("{geometry}: {e}"))?;
     let mut samples = vec![0u8; 2 * out.0];
@@ -1092,9 +1124,10 @@ pub fn rifp_raw_copy(
         lines: out.1 as u32,
         packed12: false,
         phase: (
-            ((phase.0 + origin.1) % 6) as u8,
-            ((phase.1 + origin.0) % 6) as u8,
+            ((phase.0 + origin.1) % r.cfa.tile_size()) as u8,
+            ((phase.1 + origin.0) % r.cfa.tile_size()) as u8,
         ),
+        cfa: r.cfa,
         exposure: r.exposure,
     };
     cx.log(&format!(
@@ -1118,9 +1151,10 @@ pub fn rifp_into_resz(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     job: &ReszJob,
 ) -> Result<(), String> {
-    rifp_into_resz_with_lut(cx, word, raw, job, None)
+    rifp_into_resz_with_lut(cx, word, raw, default_cfa, job, None)
 }
 
 /// [`rifp_into_resz`] with an optional `0xff960000..0xff96d000` film 3D LUT memory.
@@ -1128,6 +1162,7 @@ pub fn rifp_into_resz_with_lut(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     job: &ReszJob,
     film_lut: Option<&super::colour::FilmLutMemory>,
 ) -> Result<(), String> {
@@ -1145,6 +1180,7 @@ pub fn rifp_into_resz_with_lut(
             cx,
             &word,
             raw,
+            default_cfa,
             None,
             Some(&sampling),
             film_lut,
@@ -1164,9 +1200,16 @@ pub fn rifp_into_resz_with_lut(
     }
     let (_, _, _, out) = rifp_window(&word);
     let mut stream = job.stream(cx, out)?;
-    rifp_lines(cx, &word, raw, None, None, film_lut, |cx, y, line| {
-        stream.feed(cx, y, line)
-    })?;
+    rifp_lines(
+        cx,
+        &word,
+        raw,
+        default_cfa,
+        None,
+        None,
+        film_lut,
+        |cx, y, line| stream.feed(cx, y, line),
+    )?;
     stream.finish()
 }
 
@@ -1210,10 +1253,12 @@ fn rifp_window(
 /// inline stream to RESZ. With `sampling` (a RAW run only) the output is the whole input,
 /// sampled as given, and the window words +0x24..+0x2c are not read. Returns the output size
 /// (pixels, lines).
+#[allow(clippy::too_many_arguments)]
 fn rifp_lines(
     cx: &mut Cx<'_>,
     word: &impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     out_pitch: Option<usize>,
     sampling: Option<&Sampling>,
     film_lut: Option<&super::colour::FilmLutMemory>,
@@ -1249,6 +1294,7 @@ fn rifp_lines(
                         // The RAF payload starts where the RAW-to-RAW copy of the sensor frame
                         // started; taken as the first sample of this input.
                         phase: xtrans::XT5_RAF_SITE,
+                        cfa: default_cfa,
                         // The exposure of the session's last still picture, if any (a RAF this
                         // run recorded); the file's own exposure is not read.
                         exposure: raw.map_or(1., |r| r.exposure),
@@ -1315,14 +1361,15 @@ fn rifp_lines(
             ));
         }
         let sample = if packed12 { column / 3 * 2 } else { column / 2 };
+        let tile = r.cfa.tile_size();
         let phase = (
-            (usize::from(r.phase.0) + (offset / r.pitch) as usize) % 6,
-            (usize::from(r.phase.1) + sample as usize) % 6,
+            (usize::from(r.phase.0) + (offset / r.pitch) as usize) % tile,
+            (usize::from(r.phase.1) + sample as usize) % tile,
         );
         let raw = if packed12 {
-            xtrans::Raw::packed12(&bytes, pitch, width, lines, phase)
+            xtrans::Raw::packed12(&bytes, pitch, width, lines, phase, r.cfa)
         } else {
-            xtrans::Raw::new(&bytes, pitch, width, lines, phase)
+            xtrans::Raw::new(&bytes, pitch, width, lines, phase, r.cfa)
         }
         .map_err(|e| format!("{}: {e}", geometry()))?
         .with_response(xtrans::Response::xt5(r.exposure));
@@ -1408,8 +1455,9 @@ impl Resz {
         }
     }
     /// The movie path (`XT5_MOVIE_PATH=real`): a start whose destination is two-plane 4:2:0
-    /// ([`ReszJob::two_plane`]) scales at once from its source planes or, with source address
-    /// 0 (RCIZ: the queue starts RESZ before the RIFP run that feeds it), waits in `output` for
+    /// ([`ReszJob::two_plane`]) scales at once from its source planes or, as an inline start
+    /// ([`ReszJob::inline_source`]; RCIZ: the queue starts RESZ before the RIFP run that feeds
+    /// it), waits in `output` for
     /// the next RIFP run to end, as an inline still start does. A start the model cannot
     /// follow is logged and only completes. Other starts keep the still-path behaviour.
     pub fn with_movie_path(mut self, output: YcOutput) -> Self {
@@ -1418,7 +1466,7 @@ impl Resz {
         self
     }
     /// A block that takes the RIFP RAW movie stream as an inline source (its `inline_source`
-    /// fact): a class-3 start with a zero source address waits for the RIFP run that develops
+    /// fact): a class-3 inline start waits for the RIFP run that develops
     /// the sensor's packed RAW movie frame ([`super::movie::rifp_raw_movie`]). Other starts
     /// keep their behaviour.
     pub fn with_raw_movie_path(mut self, output: YcOutput) -> Self {
@@ -1439,8 +1487,8 @@ impl Resz {
             inline_stream: self.raw_movie,
         }
     }
-    /// A start: scale now, or, with an inline layout and source address 0 while a RIFP run is
-    /// in progress, when that run ends.
+    /// A start: scale now, or, with an inline layout and an inline source
+    /// ([`ReszJob::inline_source`]), when the next (or current) RIFP run ends.
     fn start(&self, cx: &mut Cx<'_>, job: ReszJob, rifp: &YcOutput) -> Result<(), String> {
         if job.two_plane_source() {
             let line = job.scale_from_two_plane(cx)?;
@@ -1450,9 +1498,8 @@ impl Resz {
         if !self.layout.inline {
             return job.scale(cx, None);
         }
-        let source = self.layout.source;
         let mut shared = rifp.0.lock().unwrap();
-        if job.words[&source] & 7 == 0 && job.words[&(source + 4)] == 0 {
+        if job.inline_source() {
             // The RCIZ queue starts RESZ before the RIFP run that feeds it (see the module
             // notes), so an idle RIFP waits for its next run too.
             cx.log(&format!(
@@ -1627,7 +1674,13 @@ mod tests {
             ..Default::default()
         };
         let mut cx = Cx::new(&mut host, 0, 0, 0);
-        let picture = rifp_run(&mut cx, rifp_words(RAM, RAM + 0x1000), Some(raw)).unwrap();
+        let picture = rifp_run(
+            &mut cx,
+            rifp_words(RAM, RAM + 0x1000),
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         assert_eq!(
             picture,
             YcPicture {
@@ -1647,7 +1700,7 @@ mod tests {
         let mut cx = Cx::new(&mut host, 0, 0, 0);
         let words = rifp_words(RAM + 0x1000, RAM + 0x2000);
         let copy = |o| if o == 0x1c { 48 } else { words(o) };
-        rifp_run(&mut cx, copy, Some(raw)).unwrap();
+        rifp_run(&mut cx, copy, Some(raw), xtrans::Cfa::XTrans).unwrap();
         assert_eq!(
             host.ram[0x2000..0x2000 + 48 * 12],
             host.ram[0x1000..0x1000 + 48 * 12]
@@ -1655,7 +1708,7 @@ mod tests {
         // A pitch too short for the input refuses.
         let mut cx = Cx::new(&mut host, 0, 0, 0);
         let short = |o| if o == 0x1c { 32 } else { words(o) };
-        assert!(rifp_run(&mut cx, short, Some(raw)).is_err());
+        assert!(rifp_run(&mut cx, short, Some(raw), xtrans::Cfa::XTrans).is_err());
     }
 
     /// In-camera RAW conversion: the input is a RAW the still channel did not write (the RAF
@@ -1682,7 +1735,13 @@ mod tests {
         let words = rifp_words(RAM, RAM + 0x1000);
         // Mode 0x11220000 (bits 18..16 = 2): RAW input. No still picture at all.
         let raw_mode = |o| if o == 0x08 { 0x1122_0000 } else { words(o) };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), raw_mode, None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            raw_mode,
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
         assert_eq!(
             &host.ram[0x1000..0x1000 + 48],
@@ -1690,7 +1749,13 @@ mod tests {
         );
         // The same input without the RAW mode is a packed 4:2:2 copy.
         let copy = |o| if o == 0x1c { 48 } else { words(o) };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), copy, None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            copy,
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         assert_eq!(host.ram[0x1000..0x1000 + 48], host.ram[..48]);
         // Straight tone curves, evenly spaced, on all three colours: the output is the linear
         // level, darker than the declared sRGB encoding, and it follows the curve.
@@ -1712,10 +1777,22 @@ mod tests {
                 _ => words(o),
             }
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), curve(4), None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            curve(4),
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let straight = host.ram[0x1000];
         assert!(straight < y, "linear {straight} is darker than sRGB {y}");
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), curve(2), None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            curve(2),
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let half = host.ram[0x1000];
         assert!(
             (i32::from(half) - i32::from(straight) / 2).abs() <= 1,
@@ -1774,7 +1851,13 @@ mod tests {
             0x50 => pitch as u32,
             _ => programmed.get(&o).copied().unwrap_or(0),
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), words, None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            words,
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let mut sums = [0u64; 3];
         for y in lines / 2 - 256..lines / 2 + 256 {
             for pair in width / 4 - 128..width / 4 + 128 {
@@ -1908,7 +1991,13 @@ mod tests {
             0x50 => 24,
             o => develop_words(o),
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), develop, Some(derived)).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            develop,
+            Some(derived),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
         for line in 0..6 {
             let at = 0x2000 + line * 24;
@@ -1963,7 +2052,13 @@ mod tests {
         let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
         let words = rifp_words(RAM, RAM + 0x1000);
         let packed = |o| if o == 0x1c { pitch as u32 } else { words(o) };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), packed, Some(raw)).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            packed,
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         for line in 0..12 {
             let at = 0x1000 + line * 48;
             assert_eq!(&host.ram[at..at + 48], [y, y, cb, cr].repeat(12).as_slice());
@@ -1975,7 +2070,13 @@ mod tests {
             0x20 => 12 << 16 | 12,
             o => words(o),
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), stripe, Some(raw)).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            stripe,
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         assert_eq!(
             &host.ram[0x2000..0x2000 + 24],
             [y, y, cb, cr].repeat(6).as_slice()
@@ -1986,10 +2087,162 @@ mod tests {
             0x20 => 12 << 16 | 12,
             o => words(o),
         };
-        assert!(rifp_run(&mut Cx::new(&mut host, 0, 0, 0), inside, Some(raw)).is_err());
+        assert!(
+            rifp_run(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                inside,
+                Some(raw),
+                xtrans::Cfa::XTrans,
+            )
+            .is_err()
+        );
         let words = rifp_words(RAM + 0x3000, RAM + 0x2000);
         let outside = |o| if o == 0x1c { pitch as u32 } else { words(o) };
-        assert!(rifp_run(&mut Cx::new(&mut host, 0, 0, 0), outside, Some(raw)).is_err());
+        assert!(
+            rifp_run(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                outside,
+                Some(raw),
+                xtrans::Cfa::XTrans,
+            )
+            .is_err()
+        );
+    }
+
+    /// RIFP develops Bayer RGGB still RAWs (both 16-bit and packed 12-bit, including non-zero
+    /// stripes) and file RAW inputs (no prior still captured) using `Cfa::BayerRggb`.
+    #[test]
+    fn a_rifp_run_develops_bayer_rggb_raw_and_file_input() {
+        let colour = [215u8, 95, 40];
+        let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
+        let lut = xtrans::Response::xt5(1.).mosaic_lut();
+
+        // 16-bit Bayer RGGB still RAW (24x12, pitch 64), developed from an odd-phase stripe.
+        let mut ram = vec![0u8; 0x4000];
+        for row in 0..12 {
+            xtrans::mosaic_line_cfa(
+                xtrans::Cfa::BayerRggb,
+                &colour.repeat(24),
+                (row, 0),
+                &mut ram[row * 64..row * 64 + 48],
+                &lut,
+            );
+        }
+        let mut host = RecordingHost {
+            ram_base: RAM,
+            ram,
+            ..Default::default()
+        };
+        let raw = StillRaw {
+            address: RAM,
+            pitch: 64,
+            width: 24,
+            lines: 12,
+            packed12: false,
+            cfa: xtrans::Cfa::BayerRggb,
+            ..Default::default()
+        };
+        // Start at line 1, sample 1 (byte offset 64 + 2): phase (1, 1) in 2x2 Bayer.
+        let base_words = rifp_words(RAM + 64 + 2, RAM + 0x1000);
+        let stripe = |o| match o {
+            0x20 => 8 << 16 | 12,
+            0x50 => 24,
+            o => base_words(o),
+        };
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            stripe,
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
+        for line in 0..8 {
+            let at = 0x1000 + line * 24;
+            assert_eq!(
+                &host.ram[at..at + 24],
+                [y, y, cb, cr].repeat(6).as_slice(),
+                "16-bit bayer line {line}"
+            );
+        }
+
+        // File RAW mode (no prior still picture at all) respects `default_cfa = BayerRggb`.
+        let file_words = rifp_words(RAM, RAM + 0x2000);
+        let file_mode = |o| {
+            if o == 0x08 {
+                0x1122_0000
+            } else {
+                file_words(o)
+            }
+        };
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            file_mode,
+            None,
+            xtrans::Cfa::BayerRggb,
+        )
+        .unwrap();
+        for line in 0..12 {
+            let at = 0x2000 + line * 48;
+            assert_eq!(
+                &host.ram[at..at + 48],
+                [y, y, cb, cr].repeat(12).as_slice(),
+                "file bayer line {line}"
+            );
+        }
+
+        // Packed 12-bit Bayer RGGB still RAW.
+        let (width, pitch) = (24, 40);
+        let mut p12_ram = vec![0u8; 0x4000];
+        let mut samples = vec![0u8; 2 * width];
+        for row in 0..12 {
+            xtrans::mosaic_line_cfa(
+                xtrans::Cfa::BayerRggb,
+                &colour.repeat(width),
+                (row, 0),
+                &mut samples,
+                &lut,
+            );
+            xtrans::pack12_line(&samples, &mut p12_ram[row * pitch..row * pitch + 36]);
+        }
+        let mut p12_host = RecordingHost {
+            ram_base: RAM,
+            ram: p12_ram,
+            ..Default::default()
+        };
+        let p12_raw = StillRaw {
+            address: RAM,
+            pitch: pitch as u64,
+            width: width as u32,
+            lines: 12,
+            packed12: true,
+            cfa: xtrans::Cfa::BayerRggb,
+            ..Default::default()
+        };
+        let p12_words = rifp_words(RAM, RAM + 0x1000);
+        let packed = |o| {
+            if o == 0x1c {
+                pitch as u32
+            } else {
+                p12_words(o)
+            }
+        };
+        rifp_run(
+            &mut Cx::new(&mut p12_host, 0, 0, 0),
+            packed,
+            Some(p12_raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
+        for line in 0..12 {
+            let at = 0x1000 + line * 48;
+            let expected = [y, y, cb, cr].repeat(12);
+            for (got, want) in p12_host.ram[at..at + 48].iter().zip(&expected) {
+                assert!(
+                    got.abs_diff(*want) <= 1,
+                    "packed12 bayer line {line}: got {got}, want {want}"
+                );
+            }
+        }
     }
 
     fn resz() -> Resz {
@@ -2243,39 +2496,54 @@ mod tests {
             (0xf4, 16),
             (0x04, 1),
         ];
-        let shared = YcOutput::default();
-        let mut movie = resz().with_movie_path(shared.clone());
-        movie.rifp = Some(shared.clone());
-        let mut cx = Cx::new(&mut host, 0, 0, 0);
-        let sensor = fujimod_emulator_sensor_input::sensor::Sensor::new(None, Default::default());
-        let mut rifp = rifp_device(&mut cx, sensor, &shared, true);
-        for (o, v) in words {
-            movie.write(&mut cx, 0xffd0c000 + o, 4, u64::from(v));
+        // Without and with the source words a still's direct start left behind (the queued
+        // movie start does not program them; +0x10 bit 28 makes it inline all the same).
+        for stale in [false, true] {
+            host.ram[0x1000..0x1200].fill(0xee);
+            let shared = YcOutput::default();
+            let mut movie = resz().with_movie_path(shared.clone());
+            movie.rifp = Some(shared.clone());
+            let mut cx = Cx::new(&mut host, 0, 0, 0);
+            let sensor =
+                fujimod_emulator_sensor_input::sensor::Sensor::new(None, Default::default());
+            let mut rifp = rifp_device(&mut cx, sensor, &shared, true);
+            if stale {
+                for (o, v) in [(0xd4, RAM as u32 + 0x800), (0xdc, RAM as u32 + 0xa00)] {
+                    movie.write(&mut cx, 0xffd0c000 + o, 4, u64::from(v));
+                }
+            }
+            for (o, v) in words {
+                movie.write(&mut cx, 0xffd0c000 + o, 4, u64::from(v));
+            }
+            // The X-T5 4.31 FHD run: mode 2 with an input second plane, 8 pixels by 4 lines.
+            for (o, v) in [
+                (0x08, 0x1000_6012),
+                (0x0c, RAM as u32),
+                (0x14, RAM as u32 + 0x100),
+                (0x1c, 16),
+                (0x20, 4 << 16 | 8),
+                (0x28, 7),
+                (0x2c, 3),
+                (0x04, 1),
+            ] {
+                rifp.write(&mut cx, 0xffd02000 + o, 4, u64::from(v));
+            }
+            assert!(cx.refusal().is_none());
+            assert!(host.ram[0x1000..0x1200].iter().all(|b| *b == 0xee));
+            host.now = rifp.next_deadline(0).unwrap();
+            let mut cx = Cx::new(&mut host, 0, 0, 0);
+            rifp.advance(&mut cx);
+            assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
+            assert_eq!(
+                &host.ram[0x1000..0x1005],
+                [0, 2, 4, 6, 0xee],
+                "stale {stale}"
+            );
+            assert_eq!(&host.ram[0x1010..0x1015], [32, 34, 36, 38, 0xee]);
+            assert_eq!(&host.ram[0x1100..0x1105], [0x80, 0x81, 0x84, 0x85, 0xee]);
+            assert_eq!(host.ram[0x1110], 0xee);
+            assert!(shared.take_deferred().is_none());
         }
-        // The X-T5 4.31 FHD run: mode 2 with an input second plane, 8 pixels by 4 lines.
-        for (o, v) in [
-            (0x08, 0x1000_6012),
-            (0x0c, RAM as u32),
-            (0x14, RAM as u32 + 0x100),
-            (0x1c, 16),
-            (0x20, 4 << 16 | 8),
-            (0x28, 7),
-            (0x2c, 3),
-            (0x04, 1),
-        ] {
-            rifp.write(&mut cx, 0xffd02000 + o, 4, u64::from(v));
-        }
-        assert!(cx.refusal().is_none());
-        assert!(host.ram[0x1000..0x1200].iter().all(|b| *b == 0xee));
-        host.now = rifp.next_deadline(0).unwrap();
-        let mut cx = Cx::new(&mut host, 0, 0, 0);
-        rifp.advance(&mut cx);
-        assert!(cx.refusal().is_none(), "{:?}", cx.refusal());
-        assert_eq!(&host.ram[0x1000..0x1005], [0, 2, 4, 6, 0xee]);
-        assert_eq!(&host.ram[0x1010..0x1015], [32, 34, 36, 38, 0xee]);
-        assert_eq!(&host.ram[0x1100..0x1105], [0x80, 0x81, 0x84, 0x85, 0xee]);
-        assert_eq!(host.ram[0x1110], 0xee);
-        assert!(shared.take_deferred().is_none());
 
         let mut still = resz();
         still.rifp.as_ref().unwrap().set(Some(inline));
@@ -2316,8 +2584,15 @@ mod tests {
             lines: 4,
             chroma: None,
         };
-        for mut resz in [resz(), resz_with(picture)] {
+        // The third start is queued (+0x10 bit 28) over source words an earlier direct start
+        // left (0x1800, outside the picture): it is inline all the same.
+        for (mut resz, queued) in [(resz(), false), (resz_with(picture), false), (resz(), true)] {
             let mut cx = Cx::new(&mut host, 0, 0, 0);
+            if queued {
+                for (o, v) in [(0x10, RESZ_QUEUED), (0xd4, RAM as u32 + 0x1800), (0xe0, 20)] {
+                    resz.write(&mut cx, 0xffd0c000 + o, 4, u64::from(v));
+                }
+            }
             for (o, v) in [
                 (0x14, 3 << 16 | 7),
                 (0x20, 3 << 16 | 7),
@@ -2602,6 +2877,7 @@ mod tests {
     /// address of 0.
     #[test]
     fn a_two_plane_stream_smaller_than_the_resz_source_refuses() {
+        // A source address makes the start direct only without the queue bit (+0x10 bit 28).
         let job = |source: u32| ReszJob {
             base: 0xffd0c000,
             layout: &RESZ,
@@ -2609,6 +2885,10 @@ mod tests {
             words: TWO_PLANE_FROM_RAW
                 .into_iter()
                 .chain([(0xd4, source)])
+                .map(|(o, v)| match o {
+                    0x10 if source != 0 => (o, v & !RESZ_QUEUED),
+                    _ => (o, v),
+                })
                 .collect(),
         };
         assert!(job(0).two_plane() && job(0).inline_source());

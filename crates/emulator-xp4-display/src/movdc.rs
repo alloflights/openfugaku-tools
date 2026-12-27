@@ -10,6 +10,10 @@ struct State {
     regs: Vec<u32>,
     reset_deadline: Option<u64>,
     frame_deadline: Option<u64>,
+    /// The end of the source frame the output took first when it was started between two source
+    /// frames, until its first frame completes ([`Movdc::first_frame`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_source_end: Option<u64>,
     pending: bool,
     frames: u64,
 }
@@ -20,6 +24,13 @@ pub type FrameSource = std::sync::Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
 /// Given a tick, the start of the last source frame that started at or before it, or `None`
 /// while the source has no frame clock ([`Movdc::with_frame_start`]).
 pub type FrameStart = std::sync::Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+/// The color a MOVDC output paints its scene with: the current law of the processor's
+/// programmed color unit, or `None` while it holds none (then the shared raster law applies).
+pub type ColorSource = std::sync::Arc<
+    dyn Fn() -> Option<std::sync::Arc<fujimod_emulator_imaging::color_cube::ColorCube>>
+        + Send
+        + Sync,
+>;
 pub struct Movdc {
     base: u64,
     irq: u32,
@@ -32,6 +43,8 @@ pub struct Movdc {
     frame_source: Option<FrameSource>,
     /// See [`Movdc::with_frame_start`]; construction input, not state.
     frame_start: Option<FrameStart>,
+    /// See [`Movdc::with_color`]; construction input, not state.
+    color: Option<ColorSource>,
     state: State,
 }
 impl Movdc {
@@ -59,6 +72,7 @@ impl Movdc {
             packed10: false,
             frame_source: None,
             frame_start: None,
+            color: None,
             state: State {
                 regs: vec![0; 0x10c / 4],
                 ..State::default()
@@ -93,12 +107,11 @@ impl Movdc {
     /// sensor frame, counts two sensor end-of-frame interrupts (GIC 100, 0x031c156c = 2) before
     /// the first MOVDC1 completion reaches its frame callback (0x031c1570 = 1).
     ///
-    /// With the source's frame starts ([`Movdc::with_frame_start`]) the output takes its run
-    /// bit at each source frame's start: started between two source frames, its first frame is
-    /// the next one.
+    /// The same delay holds for an output started between two source frames. X-T4 2.12 movie
+    /// playback restarts the output between two frames, and it plays only when the first
+    /// completion comes after the second frame end.
     fn first_frame(&self, now: u64) -> Option<u64> {
         match self.frame_source.as_ref().and_then(|source| source(now)) {
-            Some(end) if !self.started_by(end, now) => end.checked_add(1),
             Some(end) => self.next_frame(end),
             None => now.checked_add(self.period_ticks),
         }
@@ -111,7 +124,9 @@ impl Movdc {
             .is_none_or(|start| start(end).is_none_or(|start| start <= now))
     }
     /// Whether a stop at `now` leaves the pending frame to complete: with the source's frame
-    /// starts, the output took its run bit at the start of the source frame it processes.
+    /// starts, the output took its run bit at the start of the source frame it processes. An
+    /// output started between two source frames took it at the first of them, one frame before
+    /// its first frame completes.
     fn frame_in_progress(&self, now: u64) -> bool {
         self.frame_start.is_some()
             && self.state.reset_deadline.is_none()
@@ -119,15 +134,21 @@ impl Movdc {
                 .state
                 .frame_deadline
                 .and_then(|deadline| deadline.checked_sub(1))
-                .is_some_and(|end| self.started_by(end, now))
+                .is_some_and(|end| self.started_by(self.state.first_source_end.unwrap_or(end), now))
     }
     fn arm(&mut self, cx: &mut Cx<'_>) {
         if !self.active() {
             if !self.frame_in_progress(cx.now()) {
                 self.state.frame_deadline = None;
+                self.state.first_source_end = None;
             }
         } else if self.state.frame_deadline.is_none() {
             self.state.frame_deadline = self.first_frame(cx.now());
+            self.state.first_source_end = self
+                .frame_source
+                .as_ref()
+                .and_then(|source| source(cx.now()))
+                .filter(|&end| !self.started_by(end, cx.now()));
             if self.state.frame_deadline.is_none() {
                 cx.fail("XP4 MOVDC deadline overflow");
             }
@@ -191,7 +212,8 @@ impl Movdc {
         if y0l2 {
             return self.y0l2_rows(cx, address, width, (size >> 16) + 1);
         }
-        if !frame::paint_scene(
+        let cube = self.color.as_ref().and_then(|source| source());
+        if !frame::paint_scene_with(
             cx,
             address,
             width,
@@ -199,6 +221,8 @@ impl Movdc {
             self.r(0xd0),
             frame::YuvLayout::Packed422,
             self.state.frames,
+            1.,
+            cube.as_deref(),
         )? {
             frame::paint(
                 cx,
@@ -300,10 +324,10 @@ impl Movdc {
         self
     }
     /// Take the run bit at each source frame's start, given the start of the last source frame
-    /// at or before a tick. An output started between two source frames processes the next
-    /// one ([`Movdc::first_frame`]), and a stop (`+04 = 0`) after a frame's start lets the
-    /// frame complete; no later frame does. Without it an output always skips to the frame
-    /// after the next end and a stop drops the pending frame.
+    /// at or before a tick. A stop (`+04 = 0`) after a taken frame's start lets the pending
+    /// frame complete; no later frame does. An output started between two source frames takes
+    /// the next one, and its first frame completes one frame behind it
+    /// ([`Movdc::first_frame`]). Without it a stop drops the pending frame.
     ///
     /// X-S10 3.11, opening the menu: the 3A task starts MOVDC0/1 (0x02303d60, done bits
     /// 0x200/0x400 at 0x02de1a34) about 100k ticks after a sensor frame's end. The batch at the
@@ -313,6 +337,13 @@ impl Movdc {
     /// so that frame completes.
     pub fn with_frame_start(mut self, start: FrameStart) -> Self {
         self.frame_start = Some(start);
+        self
+    }
+    /// Paint the scene with the color of `source` while it has one (see [`ColorSource`])
+    /// instead of the shared raster law: the live view then shows the film the firmware
+    /// programmed. Only format 0 (8-bit packed 4:2:2) lines are colored.
+    pub fn with_color(mut self, source: ColorSource) -> Self {
+        self.color = Some(source);
         self
     }
     /// Also accept output format 1 (`+08 = 0x101`), which X-T3 5.11 programs
@@ -364,10 +395,17 @@ impl Movdc {
             self.packed10,
         ) || s.regs.len() != 0x10c / 4
             || s.regs[1] > 1
-            || s.frame_deadline.is_some()
-                != (s.regs[1] == 1
-                    && s.regs[0xd4 / 4] & 0x10000000 != 0
-                    && s.reset_deadline.is_none())
+        {
+            return Err("Invalid XP4 MOVDC checkpoint".into());
+        }
+        let running =
+            s.regs[1] == 1 && s.regs[0xd4 / 4] & 0x10000000 != 0 && s.reset_deadline.is_none();
+        // Only an output that takes its run bit at the source frame's start keeps a frame
+        // after a stop (`frame_in_progress`), and no output keeps one through a reset.
+        let stopped_frame = self.frame_start.is_some() && s.reset_deadline.is_none();
+        if (running && s.frame_deadline.is_none())
+            || (!running && s.frame_deadline.is_some() && !stopped_frame)
+            || (s.first_source_end.is_some() && s.frame_deadline.is_none())
         {
             return Err("Invalid XP4 MOVDC checkpoint".into());
         }
@@ -424,6 +462,7 @@ impl Device for Movdc {
                 }
                 self.state.regs[1] = 0;
                 self.state.frame_deadline = None;
+                self.state.first_source_end = None;
                 self.state.pending = false;
                 self.state.reset_deadline = cx.now().checked_add(self.reset_ticks);
                 if self.state.reset_deadline.is_none() {
@@ -455,6 +494,7 @@ impl Device for Movdc {
         }
         while let Some(at) = self.state.frame_deadline.filter(|at| *at <= cx.now()) {
             self.state.frame_deadline = None;
+            self.state.first_source_end = None;
             if let Err(error) = self.produce(cx) {
                 cx.fail(error);
                 return;
@@ -938,6 +978,31 @@ mod tests {
         f.advance(&mut Cx::new(&mut g, 0, 0x1000, 0));
         assert_eq!((d.save(), &h.ram, &h.irqs), (f.save(), &g.ram, &g.irqs));
     }
+    /// A color source is asked for its law at each format-0 output; whatever it answers,
+    /// lines with no scene to paint are the same flat lines as without one (the colored
+    /// scene itself is `frame::paint_scene_with`'s, tested there).
+    #[test]
+    fn a_color_source_is_consulted_per_output_and_leaves_sceneless_lines_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let cube = std::sync::Arc::new(fujimod_emulator_imaging::color_cube::ColorCube::build(
+            |_| [100, 200, 60],
+        ));
+        let source: ColorSource = std::sync::Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(cube.clone())
+        });
+        let (d, mut h) = setup(0x1000, 0x10030002);
+        let mut d = d.with_color(source);
+        h.now = 33;
+        d.advance(&mut Cx::new(&mut h, 0, 0x1000, 0));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        let (mut f, mut g) = setup(0x1000, 0x10030002);
+        g.now = 33;
+        f.advance(&mut Cx::new(&mut g, 0, 0x1000, 0));
+        assert_eq!((d.save(), &h.ram, &h.irqs), (f.save(), &g.ram, &g.irqs));
+    }
     #[test]
     fn frames_follow_a_source_frame_clock_once_it_has_one() {
         // A source whose frames end at 50, 90, 130, ... and that has no frame clock before 40.
@@ -998,26 +1063,91 @@ mod tests {
         h.now = 55;
         put(&mut d, &mut h, 0x1000, 4, 0);
         assert_eq!(d.next_deadline(55), None);
-        // Started at 55, between two frames: its first frame is the next one (60 to 90).
+        // Started at 55, between two frames: its first frame completes one frame behind, after
+        // the second frame end.
         put(&mut d, &mut h, 0x1000, 4, 1);
-        assert_eq!(d.next_deadline(55), Some(91));
-        // Stopped at 64, just after that frame's start: the frame completes, and none after it.
+        assert_eq!(d.next_deadline(55), Some(131));
+        // Stopped at 58, before the next frame starts: nothing was taken.
+        h.now = 58;
+        put(&mut d, &mut h, 0x1000, 4, 0);
+        assert_eq!(d.next_deadline(58), None);
+        put(&mut d, &mut h, 0x1000, 4, 1);
+        assert_eq!(d.next_deadline(58), Some(131));
+        // Stopped at 64, just after the next frame's start: the frame completes, and none after
+        // it.
         h.now = 64;
         put(&mut d, &mut h, 0x1000, 4, 0);
-        assert_eq!(d.next_deadline(64), Some(91));
-        h.now = 91;
+        assert_eq!(d.next_deadline(64), Some(131));
+        h.now = 131;
         d.advance(&mut Cx::new(&mut h, 0, 0x1000, 0));
         assert_eq!(d.state.frames, 1);
         assert!(d.state.pending);
-        assert_eq!(d.next_deadline(91), None);
+        assert_eq!(d.next_deadline(131), None);
         // A reset drops a frame in progress.
-        h.now = 95;
+        h.now = 135;
         put(&mut d, &mut h, 0x1000, 0xdc, 1);
         put(&mut d, &mut h, 0x1000, 4, 1);
-        assert_eq!(d.next_deadline(95), Some(131));
-        h.now = 104;
+        assert_eq!(d.next_deadline(135), Some(211));
+        h.now = 144;
         put(&mut d, &mut h, 0x1000, 0, 0);
-        assert_eq!(d.next_deadline(104), Some(107));
+        assert_eq!(d.next_deadline(144), Some(147));
+    }
+    #[test]
+    fn a_checkpoint_keeps_the_frame_a_stopped_output_still_completes() {
+        // The source of the test above: frames from 20, 60, 100, ... to 50, 90, 130, ...
+        let taking = |d: Movdc| {
+            d.with_frame_source(std::sync::Arc::new(|after: u64| {
+                Some((after + 30) / 40 * 40 + 10)
+            }))
+            .with_frame_start(std::sync::Arc::new(|at: u64| {
+                (at >= 20).then(|| (at - 20) / 40 * 40 + 20)
+            }))
+        };
+        let new = || Movdc::new(0xfff73000, 108, 3, 20, 81).unwrap();
+        let (d, mut h) = setup(0x1000, 0x10030002);
+        let mut d = taking(d);
+        // Started between two frames and stopped after the next one's start: that frame is still
+        // to complete at 131 with the run bit clear.
+        h.now = 14;
+        put(&mut d, &mut h, 0x1000, 0, 0);
+        h.now = 55;
+        put(&mut d, &mut h, 0x1000, 4, 1);
+        h.now = 64;
+        put(&mut d, &mut h, 0x1000, 4, 0);
+        assert_eq!(d.next_deadline(64), Some(131));
+        let saved = d.checkpoint().unwrap();
+        let mut restored = taking(new());
+        restored.restore_checkpoint(&saved).unwrap();
+        assert_eq!(restored.save(), d.save());
+        let mut value = taking(new());
+        value.restore(&d.save()).unwrap();
+        assert_eq!(value.save(), d.save());
+        // The restored output completes the frame like the original, and none after it.
+        h.now = 131;
+        restored.advance(&mut Cx::new(&mut h, 0, 0x1000, 0));
+        assert_eq!(restored.state.frames, d.state.frames + 1);
+        assert!(restored.state.pending);
+        assert_eq!(restored.next_deadline(131), None);
+        // An output without the source's frame starts drops the frame at the stop, so a
+        // checkpoint that holds one is not its own.
+        assert!(new().validate_checkpoint(&saved).is_err());
+        // No frame survives a reset, and a running output always has one to complete.
+        let mut reset = d.state.clone();
+        reset.reset_deadline = Some(70);
+        assert!(
+            value
+                .restore(&serde_json::to_value(&reset).unwrap())
+                .is_err()
+        );
+        let mut running = d.state.clone();
+        running.regs[1] = 1;
+        running.frame_deadline = None;
+        running.first_source_end = None;
+        assert!(
+            value
+                .restore(&serde_json::to_value(&running).unwrap())
+                .is_err()
+        );
     }
     #[test]
     fn checkpoints_keep_the_format_option() {

@@ -5,7 +5,7 @@ use crate::host::{parse_gpio, parse_number, parse_stub, parse_timed_poke};
 use crate::mod_loader;
 use crate::post_mortem::{parse_dumps, parse_ranges};
 use fujimod_catalog_resolution::ResolvedConfiguration;
-use fujimod_emulator::board::Board;
+use fujimod_emulator::board::{Board, WatchEntries};
 use fujimod_emulator_cpu::ExecutionPolicy;
 use fujimod_emulator_devices::graphics::scanout::Frame;
 use fujimod_emulator_session::Session;
@@ -144,6 +144,8 @@ pub struct Run {
     pub update: crate::FirmwareFile,
     pub manifest: Option<PathBuf>,
     pub watch_pcs: Option<String>,
+    /// Record every entry of the `watch_pcs` addresses instead of each processor's first.
+    pub watch_every_entry: bool,
     /// Physical ranges `ADDR:LEN[,ADDR:LEN...]` whose writes are logged to stderr.
     pub watch_writes: Option<String>,
     /// Processor address ranges `ADDR:LEN[,ADDR:LEN...]` whose loads are logged to stderr.
@@ -221,6 +223,7 @@ impl Run {
             update: update.into(),
             manifest: None,
             watch_pcs: None,
+            watch_every_entry: false,
             watch_writes: None,
             watch_reads: None,
             pc_trace: None,
@@ -286,6 +289,8 @@ const INTERACTIVE_QUANTUM: usize = 1000;
 
 /// Host-time cadence of status lines, so a slow run is visibly alive.
 const WALL_STATUS_EVERY: Duration = Duration::from_secs(10);
+/// Live consumers ask for a new frame about thirty times a second.
+const LIVE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// The stopped state of one prepared XP5 run, driven by a native frontend.
 pub struct RunHost {
@@ -326,11 +331,17 @@ pub struct RunHost {
     timed_pokes: VecDeque<(u64, u64, (u64, u32))>,
     timed_pictures: VecDeque<(u64, u64, fujimod_emulator_session::SceneChange)>,
     watch_pcs: Vec<u64>,
+    watch_entries: WatchEntries,
     watch_writes: Vec<(u64, u64)>,
     watch_reads: Vec<(u64, u64)>,
     watch_after: Option<(u64, u64)>,
     frames: Vec<Frame>,
     latest_frame: Option<Frame>,
+    /// Host only: whether a live frontend reads frames, so the displays
+    /// capture on its cadence instead of on every presented frame.
+    live: bool,
+    /// Host only: when a live consumer last asked for the next frame.
+    live_read_at: Option<Instant>,
     rec_observer: Option<crate::xp5_rec::Observer>,
     phase: super::phase::PhaseRecorder,
 }
@@ -347,6 +358,7 @@ impl RunHost {
             update,
             manifest,
             watch_pcs,
+            watch_every_entry,
             watch_writes,
             watch_reads,
             pc_trace,
@@ -399,6 +411,11 @@ impl RunHost {
             .collect::<Result<Vec<_>, _>>()?;
         watch_pcs.sort_unstable();
         watch_pcs.dedup();
+        let watch_entries = if watch_every_entry {
+            WatchEntries::Every
+        } else {
+            WatchEntries::First
+        };
         let watch_writes = parse_ranges(
             "--watch-writes",
             &watch_writes.unwrap_or_default().replace(',', ";"),
@@ -535,7 +552,7 @@ impl RunHost {
             .install_discovery_callee_stubs(&callee_stubs)?;
         session.board.set_execution_policy(policy)?;
         if watch_after_ms.is_none() {
-            session.board.watch_pcs(&watch_pcs)?;
+            session.board.watch_pcs(&watch_pcs, watch_entries)?;
             session.board.watch_writes(&watch_writes)?;
             session.board.watch_reads(&watch_reads)?;
         }
@@ -717,11 +734,14 @@ impl RunHost {
             timed_pokes,
             timed_pictures,
             watch_pcs,
+            watch_entries,
             watch_writes,
             watch_reads,
             watch_after,
             frames: Vec::new(),
             latest_frame: None,
+            live: false,
+            live_read_at: None,
             rec_observer,
             phase,
         })
@@ -750,6 +770,7 @@ impl RunHost {
             next_wall_status,
             frames,
             latest_frame,
+            live,
             rec_observer,
             timed_gpio,
             hdmi_connect_at,
@@ -758,6 +779,7 @@ impl RunHost {
             timed_pokes,
             timed_pictures,
             watch_pcs,
+            watch_entries,
             watch_writes,
             watch_reads,
             watch_after,
@@ -813,7 +835,7 @@ impl RunHost {
             && at <= now
         {
             *watch_after = None;
-            session.board.watch_pcs(watch_pcs)?;
+            session.board.watch_pcs(watch_pcs, *watch_entries)?;
             session.board.watch_writes(watch_writes)?;
             session.board.watch_reads(watch_reads)?;
             eprintln!("FUJIMOD XP5 watch-pcs armed at {after_ms} ms (tick {now})");
@@ -836,6 +858,15 @@ impl RunHost {
         .into_iter()
         .flatten()
         .fold(now.saturating_add(*slice), u64::min);
+        // A headless run archives every presented frame; a live frontend asks
+        // for its own cadence and the REC observer asks once the camera is at REC.
+        if !*live
+            || rec_observer
+                .as_ref()
+                .is_some_and(|observer| observer.wants_frames())
+        {
+            session.board.request_scanouts();
+        }
         let result = limits.step(session, *quantum, None, Some(until));
         if let Some(next) = latest_inputs
             .as_ref()
@@ -987,6 +1018,23 @@ impl RunHost {
 
     pub fn take_frames(&mut self) -> Vec<Frame> {
         std::mem::take(&mut self.frames)
+    }
+
+    /// The frames shown since the last call, asking the displays for their
+    /// next presented frame at about 30 Hz. A live frontend reading frames
+    /// replaces the headless archive's every-frame capture.
+    pub fn live_frames(&mut self) -> Vec<Frame> {
+        self.live = true;
+        let now = Instant::now();
+        if self
+            .live_read_at
+            .is_some_and(|at| now.duration_since(at) < LIVE_FRAME_INTERVAL)
+        {
+            return Vec::new();
+        }
+        self.live_read_at = Some(now);
+        self.session.board.request_scanouts();
+        self.take_frames()
     }
 
     /// The last LCD image shown, for a frontend that joins a running session.

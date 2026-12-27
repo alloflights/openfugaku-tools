@@ -257,13 +257,18 @@ impl Control {
         self.publish_readout_geometry();
         self
     }
+    /// The line count is the low half of its register. A cropped readout also
+    /// sets the upper half, whose meaning is not modeled.
+    fn readout_lines(&self, readout: Readout) -> u64 {
+        u64::from(self.word(readout.offset + READOUT_LINES) & 0xffff)
+    }
     fn publish_readout_geometry(&self) {
         if let (Some(port), Some(readout)) = (&self.readout_port, self.readout) {
             let word = |offset| u64::from(self.word(readout.offset + offset));
             let geometry = ReadoutGeometry {
                 destination: word(READOUT_DESTINATION),
                 stride: word(READOUT_STRIDE),
-                lines: word(READOUT_LINES),
+                lines: self.readout_lines(readout),
             };
             *port.lock().unwrap() = geometry;
         }
@@ -334,7 +339,7 @@ impl Control {
     }
     /// Lines of the declared sensor frame into the programmed buffer.
     fn write_frame(&self, cx: &mut Cx<'_>, r: Readout, tile_phase: (u64, u64)) {
-        let lines = u64::from(self.word(r.offset + READOUT_LINES));
+        let lines = self.readout_lines(r);
         let stride = u64::from(self.word(r.offset + READOUT_STRIDE));
         let destination = u64::from(self.word(r.offset + READOUT_DESTINATION));
         if !(6..=8192).contains(&lines) || !(12..=0x8000).contains(&stride) || stride & 1 != 0 {
@@ -924,6 +929,10 @@ mod tests {
         assert!(!port.lock().unwrap().contains(0x1020, 32));
         control.restore(&saved).unwrap();
         assert!(port.lock().unwrap().contains(0x1020, 32));
+        // The upper half of the line register is not part of the count.
+        write(&mut control, &mut host, address + READOUT_LINES, 0x94_000c);
+        assert!(!port.lock().unwrap().contains(0x1180, 32));
+        assert!(port.lock().unwrap().contains(0x1020, 32));
     }
 
     #[test]
@@ -1005,6 +1014,39 @@ mod tests {
             [WHITE, WHITE, WHITE, WHITE, BLACK, WHITE, BLACK, BLACK]
         );
         assert_eq!(h.ram[0x1000 + 16 * 6], 0);
+    }
+
+    #[test]
+    fn cropped_sensor_dma_uses_only_the_low_line_count_and_preserves_readback() {
+        // X100F 2.12 AF-S programs 0x009402f3. Use the same upper field
+        // and a small stride so the full transfer fits the test RAM.
+        let unit = BASE + 0xc0;
+        let mut h = TestHost::new();
+        let mut control = Control::new(BASE)
+            .unwrap()
+            .with_readout(Readout {
+                offset: 0xc0,
+                irq: 98,
+                ticks: 10,
+                frame_period: None,
+            })
+            .unwrap()
+            .with_sensor_frame(SENSOR_PROFILE, (2, 0))
+            .unwrap();
+        let end = 0x1000 + 755 * 16;
+        h.ram[end..end + 16].fill(0xa5);
+        write(&mut control, &mut h, unit + READOUT_LINES, 0x0094_02f3);
+        write(&mut control, &mut h, unit + READOUT_DESTINATION, 0x1000);
+        write(&mut control, &mut h, unit + READOUT_STRIDE, 16);
+        write(&mut control, &mut h, unit, 1);
+        advance(&mut control, &mut h, 10);
+        assert_eq!(
+            read(&mut control, &mut h, unit + READOUT_LINES),
+            0x0094_02f3
+        );
+        assert_eq!(read(&mut control, &mut h, unit + READOUT_STATUS), 1);
+        assert_ne!(h.ram[end - 16..end], [0; 16]);
+        assert_eq!(h.ram[end..end + 16], [0xa5; 16]);
     }
 
     #[test]

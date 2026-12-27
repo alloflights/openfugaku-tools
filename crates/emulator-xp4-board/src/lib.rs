@@ -6,6 +6,7 @@ mod device_build;
 mod devices;
 mod dsp;
 mod jpeg;
+mod live_color;
 pub mod memory;
 pub mod shared;
 mod spi_selection;
@@ -13,5 +14,4 @@ mod still;
 
 pub use definition::{Definition, NorImmutablePrefix};
 
-use fujimod_emulator_cpu::memory::Backing;
 use std::collections::BTreeMap;

@@ -20,7 +20,7 @@ mod run;
 mod storage;
 use device::{Adapters, Failures, Object};
 use fujimod_emulator::board::{
-    Board as ExecutionBoard, InterruptMap,
+    Board as ExecutionBoard, InterruptMap, WatchEntries,
     bus::{Bus, Mode},
     factory,
 };
@@ -514,7 +514,10 @@ impl Board {
     /// Observe bounded CPU writes, without reads or instruction fetches,
     /// including on AArch64 cores. `exclude_pcs` drops stores made by code in
     /// those ranges, as in `memory_watch_begin`. `memory_watch_state` and
-    /// `memory_watch_end` read and end it.
+    /// `memory_watch_end` read and end it. A store exclusive on Dynarmic A64
+    /// is recorded before its outcome is known: if another core breaks its
+    /// reservation at that moment, the record's store did not write, and its
+    /// retry is recorded again.
     #[pyo3(signature=(ranges,limit=1_000_000,exclude_pcs=None))]
     fn memory_write_watch_begin(
         &mut self,
@@ -572,6 +575,37 @@ impl Board {
             self.board()?.memory_watch_end(&mut watch).map_err(error)?;
         }
         Ok(())
+    }
+    /// Record every processor load that starts in `ranges` (processor address,
+    /// length) on every core, without its value. A board arms one read watch
+    /// and keeps it. While it is armed the board runs one processor at a time,
+    /// which changes how the cores of a board with fixed windows interleave.
+    /// Loads of a spin on RAM that the board proves and skips are not recorded.
+    fn read_watch_begin(&mut self, ranges: Vec<(u64, u64)>) -> PyResult<()> {
+        self.board_mut()?.watch_reads(&ranges).map_err(error)
+    }
+    /// The loads recorded since the last call, oldest first, and how many were
+    /// dropped over the bound.
+    #[pyo3(signature = () -> "dict[str, object]")]
+    fn read_watch_take<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let (notes, dropped) = self.board()?.take_read_notes();
+        let records: Vec<_> = notes
+            .iter()
+            .map(|note| {
+                serde_json::json!({
+                    "core": note.core,
+                    "pc": note.pc,
+                    "lr": note.lr,
+                    "callers": note.callers,
+                    "address": note.address,
+                    "physical": note.physical,
+                    "size": note.size,
+                    "tick": note.tick,
+                })
+            })
+            .collect();
+        let value = serde_json::json!({"records": records, "dropped": dropped}).to_string();
+        py.import("json")?.call_method1("loads", (value,))
     }
     fn instruction_points(&mut self, core: usize, addresses: Vec<u64>) -> PyResult<()> {
         if self.driver.is_some() {
@@ -1309,8 +1343,18 @@ impl Board {
             .serial_backup_power_lost(node, route)
             .map_err(error)
     }
-    fn watch_pcs(&mut self, addresses: Vec<u64>) -> PyResult<()> {
-        self.board_mut()?.watch_pcs(&addresses).map_err(error)
+    /// Record each processor's first entry of each address, or with
+    /// `every_entry` every entry in order, up to 200,000 records.
+    #[pyo3(signature = (addresses, *, every_entry=false))]
+    fn watch_pcs(&mut self, addresses: Vec<u64>, every_entry: bool) -> PyResult<()> {
+        let record = if every_entry {
+            WatchEntries::Every
+        } else {
+            WatchEntries::First
+        };
+        self.board_mut()?
+            .watch_pcs(&addresses, record)
+            .map_err(error)
     }
     fn pc_entries(&self) -> PyResult<String> {
         serde_json::to_string(&self.board()?.pc_entries()).map_err(|e| error(e.to_string()))
@@ -1844,6 +1888,17 @@ impl Board {
             .retain_nand(name, medium.0.clone())
             .map_err(error)
     }
+    fn nand_fail_programs(
+        &mut self,
+        name: &str,
+        first_row: u32,
+        rows: u32,
+        count: u32,
+    ) -> PyResult<()> {
+        self.session_mut()?
+            .fail_nand_programs(name, first_row, rows, count)
+            .map_err(error)
+    }
     fn card_insert(
         &mut self,
         name: &str,
@@ -1966,6 +2021,31 @@ impl Board {
             })
             .map_err(error)
     }
+    /// Declare the X-mount lens's focus axis: its position now and the ends of
+    /// its travel, in the lens's own signed units (infinity lowest).
+    fn xpp_lens_set_focus(
+        &mut self,
+        node: &str,
+        position: i16,
+        infinity: i16,
+        near: i16,
+    ) -> PyResult<()> {
+        let id = self.xpp_node(node)?;
+        self.board_mut()?
+            .with_device_inputs::<fujimod_emulator_xpp::lens::LensPort, _>(id, |lens, _| {
+                lens.set_focus(position, infinity, near)
+            })
+            .map_err(error)
+    }
+    /// The declared focus axis as (position, target, moves), or None.
+    fn xpp_lens_focus(&mut self, node: &str) -> PyResult<Option<(i16, i16, u64)>> {
+        let id = self.xpp_node(node)?;
+        self.board_mut()?
+            .with_device_inputs::<fujimod_emulator_xpp::lens::LensPort, _>(id, |lens, _| {
+                Ok(lens.focus().map(|f| (f.position, f.target, f.moves)))
+            })
+            .map_err(error)
+    }
     /// Change a declared register supplied by an X-Processor Pro I2C part.
     /// Firmware sees the new value only through its normal I2C transactions.
     fn xpp_i2c_part_input(
@@ -2085,6 +2165,11 @@ impl Board {
     /// without saving the rest of the board.
     fn outputs_state(&self) -> PyResult<String> {
         serde_json::to_string(&self.board()?.outputs_state()).map_err(|e| error(e.to_string()))
+    }
+    /// Ask the display outputs for their next presented frame.
+    fn request_scanouts(&self) -> PyResult<()> {
+        self.board()?.request_scanouts();
+        Ok(())
     }
     /// The frame each scanning output shows now, as
     /// (output, sequence, width, height, RGBA bytes).

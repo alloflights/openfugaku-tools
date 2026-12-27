@@ -132,7 +132,8 @@ pub enum CardContents {
 pub struct Card {
     /// Whether the card is in the slot at power-on.
     pub present: bool,
-    /// Whether the card's write-protect switch is set.
+    /// Whether the card's write-protect switch is set. The slot reports the
+    /// switch to the firmware; the card itself still takes writes.
     pub write_protected: bool,
     pub contents: CardContents,
     /// FAT geometry for a freshly formatted card, in place of the run's.
@@ -300,7 +301,8 @@ pub struct Request {
     pub phone: Option<serde_json::Map<String, serde_json::Value>>,
     /// The lens part folder (its `part.json` and records) or a standalone lens
     /// description file beside its records, for an EXR II body's X-mount
-    /// connector. `None`: an empty mount.
+    /// connector (`None`: an empty mount), or a catalog lens part for an
+    /// X-Processor 5 body (`None`: the body's own lens).
     pub lens: Option<std::path::PathBuf>,
     /// Internal flash and SD card kept from an earlier open, for a power-on.
     pub kept: KeptMedia,
@@ -400,9 +402,9 @@ pub struct Plan {
     pub path: StartupPath,
     /// Whether the start reads the boot ROM.
     pub boot_rom: BootRomUse,
-    /// Why the open cannot observe REC, when the firmware declares no REC
-    /// readiness facts. Such a camera is built and returned before its first
-    /// instruction.
+    /// Why the open cannot observe REC: the firmware declares no REC readiness
+    /// facts, or its first-start pages come first. Such a camera is built and
+    /// returned before its first instruction.
     pub rec_unobserved: Option<String>,
 }
 
@@ -461,15 +463,54 @@ pub struct Opened {
     /// The controls the start holds from power-on.
     pub holds: BootHolds,
     /// Why the camera was returned before its first instruction although the
-    /// request asked for REC: the firmware declares no REC readiness facts.
+    /// request asked for REC, as [`Plan::rec_unobserved`] says.
     pub rec_unobserved: Option<String>,
     /// Whether the holds are applied and not yet released.
     holds_applied: bool,
     /// The request that opened the camera, for a later power-on.
     request: Request,
+    /// Saved XP4 boot request for cold power-cycling in the desktop GUI.
+    xp4_boot_request: Option<boot::Request>,
 }
 
 impl Opened {
+    /// Return a cold-restart factory for XP4 cameras that preserves NOR flash,
+    /// the retained profile header, slot-1 SD card media, and host scene state.
+    pub fn xp4_power_cycle(
+        &self,
+    ) -> Option<impl FnMut(&Camera) -> Result<Camera, String> + 'static> {
+        let boot_request = self.xp4_boot_request.clone()?;
+        let resolved = (*self.resolved).clone();
+        let policy = self.policy;
+        let picture = self.request.picture.clone();
+        let picture_ev = self.request.picture_ev;
+        let picture_focus = self.request.picture_focus;
+        Some(move |prev: &Camera| {
+            let mut req = boot_request.clone();
+            if prev.xp4_inputs().is_some() {
+                if let Ok(nor) = prev.xp4_nor_medium() {
+                    req.nor = Some(nor);
+                }
+                if let Ok(header) = prev.xp4_profile_header() {
+                    req.profile_header = header;
+                }
+                if let Ok(card) = prev.xp4_card_medium() {
+                    req.card_medium = Some(card);
+                }
+            }
+            let mut camera = boot::open_request(resolved.clone(), req)?;
+            camera.session.board.set_execution_policy(policy)?;
+            let host_scene = camera.session.host_scene();
+            if let Some(picture) = &picture {
+                host_scene.set(picture.scene("picture").map_err(|e| e.to_string())?);
+            }
+            if let Some(stops) = picture_ev {
+                host_scene.set_stops(stops)?;
+            }
+            host_scene.set_focus(picture_focus);
+            Ok(camera)
+        })
+    }
     pub fn session(&self) -> &Session {
         &self.camera.session
     }
@@ -752,6 +793,12 @@ pub fn plan(library: &Library, request: &Request) -> Result<Plan, OpenError> {
         })?;
         settings.requested.extend(request.settings.clone());
     }
+    let first_start_pages = path == StartupPath::Xp5 && !has_user_profile(&resolved);
+    if first_start_pages && !request.settings.is_empty() {
+        return Err(refuse(format!(
+            "firmware {firmware} has no located user profile for camera settings"
+        )));
+    }
     if request.clock_seconds_2000.is_some() && path != StartupPath::Exr2 {
         return Err(refuse(format!(
             "the {processor} camera clock is not modeled yet"
@@ -767,7 +814,7 @@ pub fn plan(library: &Library, request: &Request) -> Result<Plan, OpenError> {
             "a virtual phone on an MT5931 network is unavailable for {processor}"
         )));
     }
-    if request.lens.is_some() && path != StartupPath::Exr2 {
+    if request.lens.is_some() && path == StartupPath::Application {
         return Err(refuse(format!(
             "a lens description is not modeled for {processor} yet"
         )));
@@ -790,10 +837,17 @@ pub fn plan(library: &Library, request: &Request) -> Result<Plan, OpenError> {
             "an internal-flash image is modeled for EXR II only, not {processor}"
         )));
     }
-    let rec_unobserved = observation(&resolved, path).is_none().then(|| {
+    let unobserved = if first_start_pages {
+        Some("has no located user profile, so it starts on its first-start pages and not in REC")
+    } else if observation(&resolved, path).is_none() {
+        Some("declares no REC readiness facts, so the open cannot observe REC")
+    } else {
+        None
+    };
+    let rec_unobserved = unobserved.map(|reason| {
         format!(
-            "firmware {firmware} declares no REC readiness facts, so the open cannot observe \
-             REC; the camera is built and returned before its first instruction"
+            "firmware {firmware} {reason}; the camera is built and returned before its first \
+             instruction"
         )
     });
     Ok(Plan {
@@ -803,6 +857,15 @@ pub fn plan(library: &Library, request: &Request) -> Result<Plan, OpenError> {
         boot_rom,
         rec_unobserved,
     })
+}
+
+/// Whether the catalog locates the saved user profile that marks the first-start pages done.
+fn has_user_profile(resolved: &ResolvedConfiguration) -> bool {
+    resolved
+        .reference
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.profile.is_some())
 }
 
 /// Refuse a card in a slot the body lacks, a slot the emulator does not model
@@ -877,7 +940,7 @@ fn check_cards(
 
 /// Open a camera and run it to REC or its first-start setup. A request with
 /// `run_to_rec` false builds it and applies its boot holds instead, as does a
-/// firmware that declares no REC readiness facts.
+/// firmware whose REC the open cannot observe ([`Plan::rec_unobserved`]).
 pub fn open(library: &Library, state: &StateDir, request: Request) -> Result<Opened, OpenError> {
     let plan = plan(library, &request)?;
     let first = request.cards.first();
@@ -1080,9 +1143,13 @@ fn boot_camera(opened: &mut Opened) -> Result<(), OpenError> {
 
 /// Build a camera's board and media without running its guest. A checkpoint
 /// restores into the session this returns, built from the same catalog facts
-/// the boot would use.
+/// the boot would use. Its caller did not ask for REC, so
+/// [`Opened::rec_unobserved`] is `None`.
 pub fn open_unbooted(library: &Library, request: Request) -> Result<Opened, OpenError> {
-    let plan = plan(library, &request)?;
+    let plan = Plan {
+        rec_unobserved: None,
+        ..plan(library, &request)?
+    };
     construct(library, request, plan)
 }
 
@@ -1161,45 +1228,46 @@ pub(crate) fn construct(
             cards.insert(number, card_insert(&card));
         }
     }
-    let mut camera = boot::open_request(
-        resolved.clone(),
-        boot::Request {
-            update: boot::FirmwareFile::Measured(files.update),
-            boot_rom: files.boot_rom.map(boot::FirmwareFile::Bytes),
-            nand: None,
-            settings: None,
-            camera: camera_sections,
-            application_plan: request.application_plan.clone(),
-            cards,
-            discovery: false,
-            execution_policy: request.policy,
-            sd_card_transfer_ticks: first.transfer_ticks,
-            card_layout: first.layout.clone(),
-            card_initialization_fault: first.initialization_fault.clone(),
-            data_cache_checked: request.data_cache_checked.clone(),
-            data_cache_timing: request.data_cache_timing,
-            camera_settings: if path == StartupPath::Exr2 {
-                BTreeMap::new()
-            } else if request.settings.is_empty() {
-                // The run's power-on settings are the session default.
-                resolved
-                    .configuration
-                    .preset
-                    .as_ref()
-                    .and_then(|preset| preset.settings.as_ref())
-                    .map(|settings| settings.requested.clone())
-                    .unwrap_or_default()
-            } else {
-                request.settings.clone()
-            },
-            clock_seconds_2000: request.clock_seconds_2000,
-            scene: request.scene.clone(),
-            access_point: request.access_point.clone().map(serde_json::Value::Object),
-            phone: request.phone.clone().map(serde_json::Value::Object),
-            lens: request.lens.clone(),
+    let boot_request = boot::Request {
+        update: boot::FirmwareFile::Measured(files.update),
+        boot_rom: files.boot_rom.map(boot::FirmwareFile::Bytes),
+        nand: None,
+        nor: None,
+        profile_header: None,
+        card_medium: None,
+        settings: None,
+        camera: camera_sections,
+        application_plan: request.application_plan.clone(),
+        cards,
+        discovery: false,
+        execution_policy: request.policy,
+        sd_card_transfer_ticks: first.transfer_ticks,
+        card_layout: first.layout.clone(),
+        card_initialization_fault: first.initialization_fault.clone(),
+        data_cache_checked: request.data_cache_checked.clone(),
+        data_cache_timing: request.data_cache_timing,
+        camera_settings: if path == StartupPath::Exr2 {
+            BTreeMap::new()
+        } else if request.settings.is_empty() {
+            // The run's power-on settings are the session default.
+            resolved
+                .configuration
+                .preset
+                .as_ref()
+                .and_then(|preset| preset.settings.as_ref())
+                .map(|settings| settings.requested.clone())
+                .unwrap_or_default()
+        } else {
+            request.settings.clone()
         },
-    )
-    .map_err(refuse)?;
+        clock_seconds_2000: request.clock_seconds_2000,
+        scene: request.scene.clone(),
+        access_point: request.access_point.clone().map(serde_json::Value::Object),
+        phone: request.phone.clone().map(serde_json::Value::Object),
+        lens: request.lens.clone(),
+    };
+    let mut camera = boot::open_request(resolved.clone(), boot_request.clone()).map_err(refuse)?;
+    let xp4_boot_request = camera.xp4_inputs().is_some().then_some(boot_request);
     camera
         .session
         .board
@@ -1277,6 +1345,7 @@ pub(crate) fn construct(
         rec_unobserved,
         holds_applied: false,
         request: opened_request,
+        xp4_boot_request,
     })
 }
 
