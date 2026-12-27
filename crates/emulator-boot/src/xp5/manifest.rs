@@ -493,7 +493,7 @@ mod tests {
             ("x100vi-131", 0xc000_0000),
             ("xe5-112", 0xc000_0000),
             ("xh2-530", 0xf000_0000),
-            ("xh2s-730", 0x8000_0000),
+            ("xh2s-730", 0xf000_0000),
             ("xm5-130", 0xc000_0000),
             ("xt5-431", 0xc000_0000),
         ] {
@@ -548,12 +548,12 @@ mod tests {
                 .unwrap();
             let controller = &host.options["controller"];
             assert_eq!(controller["address_high"].as_integer(), Some(address_high));
+            // The first two apertures are adjacent, so they form one span from 0.
+            assert_eq!(controller["ram_bytes"].as_integer(), Some(0xf000_0000));
             let banks = controller["ram_banks"].as_array().unwrap();
-            for (bank_base, bank_size) in [
-                (0x8000_4000, 0x6fff_c000),
-                (0x1_0000_0000, 0x8000_0000),
-                (0x1_8000_4000, 0x7fff_c000),
-            ] {
+            for (bank_base, bank_size) in
+                [(0x1_0000_0000, 0x8000_0000), (0x1_8000_4000, 0x7fff_c000)]
+            {
                 assert!(
                     banks.iter().any(|bank| {
                         let bank = bank.as_array().unwrap();
@@ -633,6 +633,21 @@ mod tests {
                 .device
                 .iter()
                 .all(|device| !(device.base..device.base + device.size).contains(&0x1_0000_1000))
+        );
+    }
+
+    #[test]
+    fn xh2s_subject_detection_buffer_is_ram() {
+        // The work buffer 0x80001000+0x13ff000 starts inside the bus-drain port's first granule:
+        // it is DRAM, and no device serves any of it or the port below it.
+        let state = xh2s_catalog_state();
+        let (base, end) = (0x8000_0000u64, 0x8140_0000u64);
+        assert!(state.memory().unwrap().in_dram(base, end - base));
+        assert!(
+            state
+                .device
+                .iter()
+                .all(|device| device.base + device.size <= base || end <= device.base)
         );
     }
 
