@@ -738,7 +738,7 @@ pub enum ConstructionModel {
     #[serde(rename = "exr-resizer")]
     ExrResizer {
         /// Completion interrupt output.
-        irq: Irqs,
+        irq: Core,
     },
     /// exr-still-engine hardware (EXR RAW or color still image engine).
     #[serde(rename = "exr-still-engine")]
