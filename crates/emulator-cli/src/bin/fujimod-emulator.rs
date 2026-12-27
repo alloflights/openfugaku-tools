@@ -162,6 +162,7 @@ struct RunFlags {
     patch: Option<String>,
     stubs: Vec<String>,
     discovery: bool,
+    allow_custom_firmware: bool,
     manifest: Option<String>,
     watch_pcs: Option<String>,
     watch_writes: Option<String>,
@@ -192,7 +193,7 @@ enum Command {
     FirmwareFetch(firmware_fetch::Arguments),
 }
 
-/// Flags that take a value; `--gui` and `--discovery` are switches.
+/// Flags that take a value; `--gui`, `--discovery` and `--allow-custom-firmware` are switches.
 const VALUED: [&str; 30] = [
     "--camera",
     "--actions",
@@ -248,14 +249,14 @@ fn parse_command(args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             .to_str()
             .ok_or("option name is not UTF-8")?
             .to_owned();
-        if key == "--gui" || key == "--discovery" {
-            if command == "open" && key == "--discovery" {
-                return Err("--discovery applies to boot, not open".into());
+        if key == "--gui" || key == "--discovery" || key == "--allow-custom-firmware" {
+            if command == "open" && key != "--gui" {
+                return Err(format!("{key} applies to boot, not open"));
             }
-            let flag = if key == "--gui" {
-                &mut gui
-            } else {
-                &mut run.discovery
+            let flag = match key.as_str() {
+                "--gui" => &mut gui,
+                "--discovery" => &mut run.discovery,
+                _ => &mut run.allow_custom_firmware,
             };
             if std::mem::replace(flag, true) {
                 return Err(format!("duplicate option: {key}"));
@@ -853,15 +854,18 @@ fn resolve_boot(arguments: &Arguments) -> Result<Boot, String> {
         (emulator::FirmwareInput::Library, emulator::RomRead::Required) => {
             library.files(&plan.firmware, true)
         }
-        (emulator::FirmwareInput::Files { update, boot_rom }, rom) => library.files_from(
-            &plan.firmware,
-            update,
-            if rom == emulator::RomRead::Skip {
+        (emulator::FirmwareInput::Files { update, boot_rom }, rom) => {
+            let boot_rom = if rom == emulator::RomRead::Skip {
                 None
             } else {
                 boot_rom.as_deref()
-            },
-        ),
+            };
+            if arguments.run.allow_custom_firmware {
+                library.files_from_allow_custom(&plan.firmware, update, boot_rom)
+            } else {
+                library.files_from(&plan.firmware, update, boot_rom)
+            }
+        }
     }
     .map_err(|error| error.to_string())?;
     if rom == emulator::RomRead::Required && files.boot_rom.is_none() {
