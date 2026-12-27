@@ -169,6 +169,50 @@ impl Room {
     }
 }
 
+/// Returns whether a contact-driver error is a recoverable scanner readiness or
+/// acknowledgment timeout that an interactive GUI loop should log and discard
+/// instead of terminating the emulator.
+fn is_recoverable_contact_error(error: &str) -> bool {
+    error.starts_with("physical contact scanner is not ready:")
+        || error.starts_with("physical contact acknowledgment timed out:")
+}
+
+fn recover_contact_error(
+    result: Result<(), String>,
+    discard: impl FnOnce() -> Option<String>,
+) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if is_recoverable_contact_error(&error) => {
+            let discarded = discard();
+            eprintln!(
+                "fujimod-gui: ignoring stalled physical contact ({error}; discarded={discarded:?})"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn step_with_contact_recovery(run: &mut dyn Run) -> Result<(), String> {
+    let result = run.step();
+    recover_contact_error(result, || run.session_mut().discard_stalled_contact())
+}
+
+fn release_with_contact_recovery(run: &mut dyn Run, control: &str) -> Result<(), String> {
+    match run.session_mut().contact_input(control, None, true) {
+        Ok(()) => Ok(()),
+        Err(error) if is_recoverable_contact_error(&error) => {
+            let discarded = run.session_mut().discard_stalled_contact();
+            eprintln!(
+                "fujimod-gui: ignoring stalled physical contact release for {control} ({error}; discarded={discarded:?})"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Serve `run` in its room while its host is `open` (for a desktop window,
 /// [`crate::launch::Window::open`]); controllers joining and leaving do not end the run.
 pub fn serve<R: Run>(
@@ -182,7 +226,7 @@ pub fn serve<R: Run>(
         while open() {
             crate::log::beat();
             viewer.service(&mut run)?;
-            run.step()?;
+            step_with_contact_recovery(&mut run)?;
             let frames = run.frames()?;
             viewer.show(&frames)?;
             viewer.finish_step(&run);
@@ -366,10 +410,10 @@ impl Viewer {
         }
         self.min_press_ticks = run.ticks_per_second() * MIN_PRESS_MS / 1000;
         for control in self.releases.ready(run.session().board.now()) {
-            run.session_mut().contact_input(&control, None, true)?;
+            release_with_contact_recovery(run, &control)?;
         }
         for control in std::mem::take(&mut self.pending_releases) {
-            run.session_mut().contact_input(&control, None, true)?;
+            release_with_contact_recovery(run, &control)?;
         }
         for (id, mut socket) in std::mem::take(&mut self.joining) {
             match socket.try_receive() {
@@ -402,7 +446,7 @@ impl Viewer {
             self.leave(&id);
         }
         for control in std::mem::take(&mut self.pending_releases) {
-            run.session_mut().contact_input(&control, None, true)?;
+            release_with_contact_recovery(run, &control)?;
         }
         self.publish_state(run.session());
         Ok(())
