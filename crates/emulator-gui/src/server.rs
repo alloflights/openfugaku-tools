@@ -221,6 +221,10 @@ pub fn serve<R: Run>(
     open: &mut dyn FnMut() -> bool,
 ) -> Result<Value, String> {
     let mut viewer = room.join(&mut || !open())?;
+    // Pace interactive GUI sessions at 1x real time by default so fast CPU
+    // backends (e.g. Dynarmic) do not race into camera auto-sleep or stretch
+    // short mouse clicks into multi-second guest holds.
+    viewer.real_time = Some((Instant::now(), run.session().board.now()));
     crate::log::serving(true);
     let served = (|| {
         while open() {
