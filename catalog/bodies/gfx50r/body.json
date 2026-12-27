@@ -179,14 +179,28 @@
         }
       ],
       "live_view_image": {
-        "basis": "GFX 50R 3.11 runs output unit 1 with 0x02ff03ff at +0x18 and 1024 at +0xc4 in stills, then 0x023f03ff at +0x18 in movie mode. Unit 0 shares the scene. Uniform neutral gray is a synthetic input.",
+        "basis": "GFX 50R 3.11 runs output unit 1 with 0x02ff03ff at +0x18 and 1024 at +0xc4 in stills, then 0x023f03ff at +0x18 in movie mode. Unit 0 shares the scene. The initial gray pair is synthetic.",
         "unit": 4294270976,
         "lines": 768,
         "ycbcr": [
           96,
           128,
           128
-        ]
+        ],
+        "film": {
+          "basis": "In the emulator GFX 50R 3.11 programs white balance at 0xfff47000 +0x100/+0x104, the matrix at +0x300 and three curves from +0x400 during preview and recording. Use the observed gains as a relative reference for a synthetic neutral scene. This is a declared live-view approximation without camera calibration.",
+          "color": 4294209536,
+          "linear_rgb": [
+            1024,
+            1024,
+            1024
+          ],
+          "white_balance_reference": [
+            552,
+            302,
+            566
+          ]
+        }
       },
       "dram_refresh": {
         "basis": "Declared refresh level 0; not measured.",

@@ -6134,6 +6134,7 @@ class ResetLensRegistration(TypedDict, total=False):
 class ResetLiveViewFilm(TypedDict, total=False):
     basis: Required[str]
     camera_raw_radiance: NotRequired[ResetCameraRawRadiance | None]
+    color: NotRequired[int | None]
     daylight: NotRequired[ResetDaylightPicture | None]
     linear_rgb: Required[list[int]]
     white_balance_reference: Required[list[int]]

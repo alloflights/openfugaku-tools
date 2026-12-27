@@ -1517,11 +1517,12 @@ fn nodes(
             model["live_view_image"] =
                 json!({ "lines": image.lines, "ycbcr": image.ycbcr, "scene": image.scene });
             if let Some(film) = &image.film {
-                if development.is_none_or(|d| d.color.is_none())
-                    || image.scene.is_some()
-                    || image.host_image.is_some()
-                {
-                    return Err("a live-view film needs the still color unit and no scene".into());
+                if image.scene.is_some() || image.host_image.is_some() {
+                    return Err("a live-view film has no scene or host image".into());
+                }
+                let still_color = development.and_then(|d| d.color);
+                if film.color.is_none() && still_color.is_none() {
+                    return Err("a live-view film needs a color unit".into());
                 }
                 model["live_view_image"]["film"] = json!({
                     "linear_rgb": camera_raw_radiance.unwrap_or(film.linear_rgb),
@@ -1530,6 +1531,16 @@ fn nodes(
                         None => film.white_balance_reference,
                     },
                 });
+                if let Some(color) = film.color {
+                    if still_color.is_some_and(|other| other != color)
+                        || !maps.register_blocks.iter().any(|block| block.base == color)
+                    {
+                        return Err(
+                            "the live-view film must use the shared color register block".into(),
+                        );
+                    }
+                    model["live_view_image"]["film"]["color"] = json!(color);
+                }
                 // The sensor's host picture is the scene the film develops in live view.
                 if let Some(picture) = inputs.sensor_image {
                     model["live_view_image"]["film"]["picture"] = json!({
@@ -2406,8 +2417,19 @@ mod tests {
             .filter(|m| m["kind"] == "register-block" && !m["frames"].is_null())
             .collect::<Vec<_>>();
         assert_eq!(outputs.len(), 2);
+        assert!(
+            resolved
+                .hardware_inputs()
+                .unwrap()
+                .still_development
+                .is_none()
+        );
         for output in outputs {
             assert_eq!(output["frames"]["period_ticks"], 1_601_600);
+            let film = &output["live_view_image"]["film"];
+            assert_eq!(film["color"], 0xfff4_7000_u64);
+            assert_eq!(film["white_balance_reference"], json!([552, 302, 566]));
+            assert!(film.get("picture").is_none());
         }
         assert_eq!(
             node(&assembly.devices, "key-lines")["lines"],
@@ -2657,7 +2679,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_view_film_reaches_its_unit_and_needs_the_still_color_unit() {
+    fn a_live_view_film_defaults_to_the_still_color_unit() {
         let resolved = ResolvedConfiguration::bundled("xt20-211").unwrap();
         let maps = block_register_layouts(
             &resolved.reference.soc,
@@ -2700,20 +2722,37 @@ mod tests {
             .clone()
             .unwrap();
         assert_eq!(film.linear_rgb, [1015, 764, 577]);
+        assert!(serde_json::to_value(&film).unwrap().get("color").is_none());
         let block = find(&built(&reset).unwrap());
         assert_eq!(
             block["live_view_image"]["film"],
             json!({"linear_rgb": [1015, 764, 577], "white_balance_reference": [1138, 604, 1096]})
         );
         let mut without = reset.clone();
-        without.still_development.as_mut().unwrap().color = None;
-        assert!(built(&without).is_err());
+        without.still_development = None;
+        assert_eq!(
+            built(&without).unwrap_err(),
+            "a live-view film needs a color unit"
+        );
+        let mut conflict = reset.clone();
+        conflict
+            .live_view_image
+            .as_mut()
+            .unwrap()
+            .film
+            .as_mut()
+            .unwrap()
+            .color = Some(0xfffa_c000);
+        assert_eq!(
+            built(&conflict).unwrap_err(),
+            "the live-view film must use the shared color register block"
+        );
         let mut scene = reset.clone();
         scene.live_view_image.as_mut().unwrap().scene =
             Some("declared-rgb-bars-ramp-moving-square-bt601-limited-v1".into());
         assert_eq!(
             built(&scene).err().unwrap(),
-            "a live-view film needs the still color unit and no scene"
+            "a live-view film has no scene or host image"
         );
     }
 
