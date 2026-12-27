@@ -72,6 +72,9 @@ pub struct Secondary {
     /// Further register targets; see secondary::Bank.
     #[serde(default)]
     pub extra_registers: Vec<ExtraRegister>,
+    /// Register/status targets attached to the secondary bus.
+    #[serde(default)]
+    pub status: Vec<register_status::Options>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,6 +276,7 @@ impl Options {
                     topology,
                     connected,
                     extra_registers,
+                    status,
                 } = *options;
                 let mut extra_addresses = BTreeSet::new();
                 if extra_registers.iter().any(|e| {
@@ -286,6 +290,18 @@ impl Options {
                 }) {
                     return Err("invalid secondary I2C extra register target".into());
                 }
+                if status.iter().any(|s| {
+                    s.address >= 128
+                        || Some(s.address) == register_address
+                        || Some(s.address) == pwic_address
+                        || !extra_addresses.insert(s.address)
+                }) {
+                    return Err("invalid secondary I2C status target".into());
+                }
+                let status = status
+                    .into_iter()
+                    .map(|o| register_status::RegisterStatus::new(o, register_status::Wiring))
+                    .collect::<Result<_, _>>()?;
                 let banks = extra_registers
                     .into_iter()
                     .map(|e| secondary::Bank {
@@ -339,6 +355,7 @@ impl Options {
                     target_registers: register_values,
                     pwic_registers: pwic_values,
                     secondary_usb_connected: connected.unwrap_or(false),
+                    status,
                     ..Default::default()
                 }
             }

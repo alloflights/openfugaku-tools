@@ -101,15 +101,18 @@ impl<'a> Nodes<'a> {
             .ok_or("session definition has no device nodes")?
             .iter()
             .collect();
-        let one = |wanted: &str| -> Result<&Value, String> {
-            let found: Vec<_> = all.iter().filter(|node| kind(node) == wanted).collect();
+        let one_of = |wanted: &[&str]| -> Result<&Value, String> {
+            let found: Vec<_> = all
+                .iter()
+                .filter(|node| wanted.contains(&kind(node)))
+                .collect();
             match found.as_slice() {
                 [node] => Ok(**node),
                 _ => Err("Contact compiler requires one declared GPIO and ADC owner".into()),
             }
         };
-        let gpio = one("gpio")?;
-        let adc = one("adc")?;
+        let gpio = one_of(&["gpio"])?;
+        let adc = one_of(&["adc", "exr-adc"])?;
         let serial = serial_routes(&all, &["registers"])
             .into_iter()
             .map(|(_, route)| route)
@@ -120,7 +123,14 @@ impl<'a> Nodes<'a> {
             adc: name(adc),
             serial,
             gpio_levels: numbers(&gpio["model"]["options"]["input_levels"]),
-            adc_samples: numbers(&adc["model"]["options"]["samples"]),
+            adc_samples: {
+                let s = numbers(&adc["model"]["options"]["samples"]);
+                if s.is_empty() {
+                    numbers(&adc["model"]["options"]["inputs"])
+                } else {
+                    s
+                }
+            },
             mappings: execution["mappings"]
                 .as_array()
                 .into_iter()

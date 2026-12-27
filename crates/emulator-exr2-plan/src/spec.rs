@@ -413,6 +413,8 @@ pub enum Model {
         options: fujimod_emulator_devices::exr::display_pipe::Options,
         irq: Option<InterruptLine>,
         layer_irq: Option<InterruptLine>,
+        #[serde(default)]
+        live_video: Option<String>,
     },
     Companion {
         options: serde_json::Value,

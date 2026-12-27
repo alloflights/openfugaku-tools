@@ -1124,9 +1124,10 @@ fn run_exr2(mut boot_options: Boot) -> Result<Outcome, String> {
             }
             if directory.is_some()
                 && now >= next_frame
+                && let Some(scanout_node) = status_report.scanout_node.as_deref()
                 && let Some(instance) = status_report.scanout_instance
             {
-                outputs.capture_rec(session, instance, now)?;
+                outputs.capture_rec(session, scanout_node, instance, now)?;
                 next_frame = now.saturating_add(boot::EXR2_TICKS_PER_SECOND / 30);
             }
             Ok(())
