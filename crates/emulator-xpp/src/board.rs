@@ -2,8 +2,8 @@
 //! The caller supplies checked wiring, assets, and physical contact inputs.
 use crate::{
     adc, blocks, boot, clocks, display, dram, encoder, face, flash, h264, i2c, i2s,
-    image_converter, imaging, keys, lens, movie_codec, power, resets, sd, serial, shutter,
-    statistics, sync, timer, touch_xt20,
+    image_converter, imaging, keys, lens, movie_codec, picture_mapper, power, resets, sd, serial,
+    shutter, statistics, sync, timer, touch_xt20,
 };
 use fujimod_catalog_configuration::RunEngine;
 use fujimod_emulator::board::{
@@ -365,6 +365,11 @@ pub enum Model {
         samples_per_tick: u64,
     },
     ImageConverter {
+        base: u64,
+        irq: u32,
+        samples_per_tick: u64,
+    },
+    PictureMapper {
         base: u64,
         irq: u32,
         samples_per_tick: u64,
@@ -1467,6 +1472,15 @@ pub fn build_at_epoch(
                     irq,
                     samples_per_tick,
                 )?),
+            )?,
+            Model::PictureMapper {
+                base,
+                irq,
+                samples_per_tick,
+            } => devices.register(
+                base,
+                picture_mapper::WINDOW,
+                Box::new(picture_mapper::Mapper::new(base, irq, samples_per_tick)?),
             )?,
             Model::Hdmi { base } => devices.register(
                 base,

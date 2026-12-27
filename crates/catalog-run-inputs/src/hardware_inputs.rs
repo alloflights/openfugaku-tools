@@ -2143,6 +2143,9 @@ pub struct HardwareReset {
     /// Declared shutter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<ShutterInput>,
+    /// Independently driven second shutter motor and its own sensors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_shutter_motor: Option<ShutterInput>,
     /// Declared keys on external interrupt lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_lines: Option<KeyLinesInput>,

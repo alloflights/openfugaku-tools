@@ -394,12 +394,14 @@ fn block_register_layouts(
                 ..
             } => {
                 let frames = frames.as_ref().map(|frames| RegisterBlockFrames {
+                    recording_output: frames.recording_output,
                     start: frames.start.clone(),
                     stopped: frames.stopped.clone(),
                     irq_route: first_irq(block).unwrap_or_default() as u32,
                     period_ticks: frames.period_ticks,
                 });
                 let job = job.as_ref().map(|job| RegisterBlockJob {
+                    resize_profile: job.resize_profile.clone(),
                     start: job.start.clone(),
                     status: job.status.clone(),
                     stop: job.stop.clone(),
@@ -694,6 +696,10 @@ fn block_register_layouts(
             | BlockDevice::XppImageConverter {
                 samples_per_tick,
                 basis,
+            }
+            | BlockDevice::XppPictureMapper {
+                samples_per_tick,
+                basis,
             } => {
                 let unit = Some(XppPictureUnit {
                     base: block.base,
@@ -702,10 +708,10 @@ fn block_register_layouts(
                     samples_per_tick: *samples_per_tick,
                     size: block.size,
                 });
-                if matches!(device, BlockDevice::XppMovieCodec { .. }) {
-                    maps.xpp_movie_codec = unit;
-                } else {
-                    maps.xpp_image_converter = unit;
+                match device {
+                    BlockDevice::XppMovieCodec { .. } => maps.xpp_movie_codec = unit,
+                    BlockDevice::XppImageConverter { .. } => maps.xpp_image_converter = unit,
+                    _ => maps.xpp_picture_mapper = unit,
                 }
             }
             BlockDevice::SensorCommand {
@@ -1460,6 +1466,15 @@ fn nodes(
                 "word": c.word, "value": c.value, "status": c.status, "mask": c.mask, "state": c.state,
             }))
             .collect::<Vec<_>>());
+        // The playback resizer operates even on boards with no still
+        // development model. A board's full development profile takes precedence.
+        if let Some(profile) = block
+            .job
+            .as_ref()
+            .and_then(|job| job.resize_profile.as_ref())
+        {
+            model["work"] = json!({ "law": "resize", "profile": profile });
+        }
         if let Some(development) = development {
             let law = if block.base == development.developer {
                 let mut law = json!({ "law": "develop", "profile": development.profile,
@@ -1496,7 +1511,9 @@ fn nodes(
                 model["work"] = law;
             }
         }
-        if let Some(image) = image.filter(|image| image.unit == block.base) {
+        // Both output units develop the same scene, each at its own geometry.
+        let recording = block.frames.as_ref().is_some_and(|f| f.recording_output);
+        if let Some(image) = image.filter(|image| image.unit == block.base || recording) {
             model["live_view_image"] =
                 json!({ "lines": image.lines, "ycbcr": image.ycbcr, "scene": image.scene });
             if let Some(film) = &image.film {
@@ -1606,6 +1623,7 @@ fn nodes(
     for (name, unit) in [
         ("movie-codec", &maps.xpp_movie_codec),
         ("image-converter", &maps.xpp_image_converter),
+        ("picture-mapper", &maps.xpp_picture_mapper),
     ] {
         if let Some(unit) = unit {
             node(
@@ -1885,9 +1903,13 @@ fn nodes(
             }),
         );
     }
-    if let Some(shutter) = &reset.shutter {
+    for (name, shutter) in [
+        ("shutter", &reset.shutter),
+        ("shutter-2", &reset.second_shutter_motor),
+    ] {
+        let Some(shutter) = shutter else { continue };
         node(
-            "shutter".into(),
+            name.into(),
             json!({
                 "kind": "shutter", "mode": shutter.mode, "motor": shutter.motor,
                 "sensors": shutter.sensors, "line": shutter.line, "positions": shutter.positions,
@@ -2291,11 +2313,13 @@ mod tests {
     }
 
     #[test]
-    fn movie_playback_is_xt20_and_xt2_and_the_h264_encoder_is_xt20_only() {
-        for (configuration, encoder, playback) in [
-            ("gfx50r-311", false, false),
-            ("xt2-441", false, true),
-            ("xt20-211", true, true),
+    fn picture_units_are_shared_but_the_h264_front_end_is_xt20_only() {
+        for (configuration, encoder) in [
+            ("gfx50r-311", false),
+            ("xh1-215", false),
+            ("xpro2-511", false),
+            ("xt2-441", false),
+            ("xt20-211", true),
         ] {
             let resolved = ResolvedConfiguration::bundled(configuration).unwrap();
             let maps = block_register_layouts(
@@ -2315,17 +2339,80 @@ mod tests {
                 encoder,
                 "{configuration} H.264 idle block"
             );
-            assert_eq!(
-                maps.xpp_movie_codec.is_some(),
-                playback,
-                "{configuration} movie codec"
-            );
-            assert_eq!(
-                maps.xpp_image_converter.is_some(),
-                playback,
-                "{configuration} image converter"
-            );
+            for (unit, base, irq) in [
+                (maps.xpp_movie_codec, 0xfffc_c000, 137),
+                (maps.xpp_picture_mapper, 0xfffd_4000, 142),
+                (maps.xpp_image_converter, 0xfffd_5000, 143),
+            ] {
+                let unit = unit.unwrap();
+                assert_eq!((unit.base, unit.irq_route), (base, irq), "{configuration}");
+            }
+            let recording: Vec<_> = maps
+                .register_blocks
+                .iter()
+                .filter(|block| block.frames.as_ref().is_some_and(|f| f.recording_output))
+                .map(|block| block.base)
+                .collect();
+            assert_eq!(recording, [0xfff5_5000], "{configuration}");
         }
+    }
+
+    #[test]
+    fn gfx50r_shutter_and_display_timing_support_movie_mode() {
+        let resolved = ResolvedConfiguration::bundled("gfx50r-311").unwrap();
+        let assembly = assemble(
+            &resolved,
+            &Inputs {
+                starts: &starts(),
+                sub_cpu_registers: &[],
+                assets: &BTreeMap::new(),
+                sensor_image: None,
+            },
+        )
+        .unwrap();
+        let a = node(&assembly.devices, "shutter");
+        let b = node(&assembly.devices, "shutter-2");
+        assert_eq!(a["motor"], json!([0, 1]));
+        assert_eq!(a["sensors"], json!([[0, 3], [10, 2]]));
+        assert_eq!(a["line"], 3);
+        assert_eq!(b["motor"], json!([2, 3]));
+        assert_eq!(b["sensors"], json!([[0, 6]]));
+        assert_eq!(b["line"], 6);
+        let resizer = assembly.devices["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| &node["model"])
+            .find(|model| model["base"] == 0xfffc_3000u64)
+            .unwrap();
+        assert_eq!(resizer["work"]["law"], "resize");
+        assert_eq!(
+            resizer["work"]["profile"],
+            "xpp-declared-xtrans-nearest-srgb-jfif-422-v1"
+        );
+        // The audio meter runs on a display interrupt. Its callback must
+        // leave time for the movie task to refill the audio ring.
+        let frames = node(&assembly.devices, "display-frames");
+        assert_eq!(frames["period_ticks"], 800_000);
+        // Sensor output runs at the default 29.97 fps movie cadence.
+        for name in ["frame-sync", "statistics"] {
+            assert_eq!(node(&assembly.devices, name)["period_ticks"], 1_601_600);
+        }
+        let outputs = assembly.devices["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| &n["model"])
+            .filter(|m| m["kind"] == "register-block" && !m["frames"].is_null())
+            .collect::<Vec<_>>();
+        assert_eq!(outputs.len(), 2);
+        for output in outputs {
+            assert_eq!(output["frames"]["period_ticks"], 1_601_600);
+        }
+        assert_eq!(
+            node(&assembly.devices, "key-lines")["lines"],
+            json!([[0, 0, 0], [1, 0, 1]])
+        );
     }
 
     #[test]
@@ -2410,8 +2497,11 @@ mod tests {
             0xfff1_b000_u64,
             "the audio port"
         );
-        // Movie playback: the codec decodes and the converter stores its
-        // pictures for the display.
+        // Movie preview, recording and playback.
+        assert_eq!(
+            *engine(0xfffd_4000),
+            json!({"kind": "picture-mapper", "base": 0xfffd_4000_u64, "irq": 142, "samples_per_tick": 16})
+        );
         assert_eq!(
             *engine(0xfffc_c000),
             json!({"kind": "movie-codec", "base": 0xfffc_c000_u64, "irq": 137, "samples_per_tick": 8})
@@ -2449,6 +2539,12 @@ mod tests {
             .unwrap();
         assert_eq!(unit["frames"]["period_ticks"], 880000);
         assert_eq!(unit["live_view_image"]["lines"], 480);
+        let movie = blocks
+            .clone()
+            .find(|m| m["base"] == 0xfff5_5000_u64)
+            .unwrap();
+        assert_eq!(movie["live_view_image"], unit["live_view_image"]);
+        assert_eq!(movie["frames"]["irq"], 107);
         // Measured statistics scene and the window buffer from its asset.
         let statistics = node(devices, "statistics");
         assert_eq!(statistics["scene"], json!([144736, 383321, 33695]));

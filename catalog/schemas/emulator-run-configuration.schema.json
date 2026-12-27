@@ -416,6 +416,17 @@
           },
           "type": "array"
         },
+        "second_shutter_motor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetShutterInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Independently driven second shutter motor and its own sensors."
+        },
         "sensor_frame": {
           "anyOf": [
             {
