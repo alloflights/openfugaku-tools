@@ -870,6 +870,7 @@ impl Block {
                         lines,
                         width,
                         phase,
+                        fujimod_emulator_imaging::xtrans::Cfa::XTrans,
                         film.as_ref().map(|(film, factors)| (film, *factors)),
                     )?;
                     (

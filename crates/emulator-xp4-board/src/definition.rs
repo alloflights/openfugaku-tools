@@ -500,6 +500,9 @@ pub struct ImagingStillScene {
     /// Level per sample of the input buffer's optical-black statistics blocks.
     #[serde(default)]
     pub optical_black_level: Option<u32>,
+    /// Color filter array mosaic pattern of the sensor readout (X-Trans by default).
+    #[serde(default)]
+    pub cfa: fujimod_emulator_imaging::xtrans::Cfa,
 }
 
 /// The still develop's sensor exposure law, as the catalog declares it
@@ -606,11 +609,15 @@ pub struct StillEngine {
     /// see `crate::still::Engine::developing_from_sensor`).
     #[serde(default)]
     pub raw_from_sensor: bool,
-    /// RECC with `raw` only: the X-Trans site (line, sample) of the first
-    /// sample of a RAW read back from a RAF file, which RAW conversion
-    /// develops (opt-in, see `crate::still`). Absent, such a band refuses.
+    /// RECC with `raw` only: the CFA site (line, sample) of the first sample
+    /// of a RAW read back from a RAF file, which RAW conversion develops
+    /// (opt-in, see `crate::still`). Absent, such a band refuses.
     #[serde(default)]
     pub file_raw_site: Option<(u8, u8)>,
+    /// RECC with `file_raw_site` only: color filter array mosaic pattern of a
+    /// RAW read back from a RAF file. Absent, inherits `raw.cfa` or X-Trans.
+    #[serde(default)]
+    pub file_raw_cfa: Option<fujimod_emulator_imaging::xtrans::Cfa>,
     /// RECC with `raw` or `raw_from_sensor` only: its still bands develop with the color the
     /// firmware programs into its two color pages (opt-in, see
     /// `crate::still`). Absent, they develop with the declared sRGB law.

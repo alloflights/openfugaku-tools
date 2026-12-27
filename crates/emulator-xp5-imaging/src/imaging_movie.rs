@@ -190,6 +190,7 @@ pub fn rifp_raw_movie(
         buffer.width as usize,
         buffer.lines as usize,
         phase,
+        buffer.cfa,
     )?
     .with_response(xtrans::Response::xt5(buffer.exposure));
     // Functional approximation at the first stripe: nearest X-Trans

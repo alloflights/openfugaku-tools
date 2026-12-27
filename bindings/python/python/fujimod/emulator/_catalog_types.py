@@ -6331,6 +6331,9 @@ class ResetSelect(TypedDict, total=False):
     port: Required[int]
 
 
+type ResetSensorCfa = Literal["x-trans", "bayer-rggb"]
+
+
 class ResetSensorFrame(TypedDict, total=False):
     basis: Required[str]
     profile: Required[str]
@@ -6581,6 +6584,7 @@ class ResetXp4SensorFrameTiming(TypedDict, total=False):
 
 class ResetXp4StillDevelop(TypedDict, total=False):
     basis: Required[str]
+    cfa: NotRequired[ResetSensorCfa | None]
     file_site: NotRequired[list[int] | None]
     min_lines: Required[int]
     optical_black: Required[list[int]]

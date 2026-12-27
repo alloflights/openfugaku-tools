@@ -4,6 +4,7 @@ use fujimod_emulator_devices::bus::ReadValidity;
 use fujimod_emulator_devices::checkpoint::Checkpoint;
 use fujimod_emulator_devices::{Cx, Device};
 use fujimod_emulator_imaging::exposure::{Exposure, ExposureHandle, exposed_line};
+pub use fujimod_emulator_imaging::xtrans::Cfa;
 use fujimod_emulator_imaging::{frame::Scene, xtrans};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -223,6 +224,8 @@ pub struct StillChannel {
     /// 4.31: still capture writes 7776x5250 and RIFP develops 7752x5184 from sample 24 of line
     /// 66 (input 0xbb10d1e0 in the RAW at 0xbb00f6b0, pitch 0x3d80), so (24, 66).
     pub optical_black: (u32, u32),
+    /// Color filter array mosaic pattern (X-Trans 6x6 or Bayer 2x2 RGGB).
+    pub cfa: Cfa,
 }
 /// Full read-outs that carry the host scene (opt-in, [`Sensor::with_scene_readout`]).
 ///
@@ -230,11 +233,12 @@ pub struct StillChannel {
 /// writes 6276x4212 16-bit samples (format code 4) through channel 0 at 0x47497fd0, pitch
 /// 0x31e0, while live view writes 6240x86 strips through the same channel. Without this
 /// option every frame is the synthetic ramp. With it, a 16-bit frame of at least
-/// `min_lines` lines holds the scene instead, as X-Trans samples with site (0, 0) at the
-/// destination and `optical_black` margins (samples on the left, lines on top) at black
-/// level, at the levels of the still channel ([`StillChannel`]); the frame is recorded as
-/// the last still picture ([`Sensor::still_raw_at`]), so a develop engine can find it.
-/// Shorter and packed 12-bit frames keep the ramp.
+/// `min_lines` lines holds the scene instead, as CFA mosaic samples ([`Cfa::XTrans`] or
+/// [`Cfa::BayerRggb`]) with site (0, 0) at the destination and `optical_black` margins
+/// (samples on the left, lines on top) at black level, at the levels of the still channel
+/// ([`StillChannel`]); the frame is recorded as the last still picture
+/// ([`Sensor::still_raw_at`]), so a develop engine can find it. Shorter and packed 12-bit
+/// frames keep the ramp.
 #[derive(Clone, Copy)]
 pub struct SceneReadout {
     /// The picture the sensor sees.
@@ -247,6 +251,8 @@ pub struct SceneReadout {
     /// The sensor's daylight white balance (green, red, blue levels) when it isn't the X-T5
     /// model's: the colour response of [`xtrans::Response::daylight`].
     pub daylight: Option<[u16; 3]>,
+    /// Color filter array mosaic pattern (X-Trans 6x6 or Bayer 2x2 RGGB).
+    pub cfa: Cfa,
 }
 /// Where the still channel wrote its last picture.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,16 +264,22 @@ pub struct StillRaw {
     /// Packed 12-bit lines (two samples in three bytes) instead of 16-bit containers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub packed12: bool,
-    /// X-Trans tile site (line, sample) of the first sample: (0, 0) for a still channel
+    /// Tile site (line, sample) of the first sample: (0, 0) for a still channel
     /// picture; a RIFP RAW-to-RAW copy of a crop keeps the crop's site.
     #[serde(default, skip_serializing_if = "is_origin")]
     pub phase: (u8, u8),
+    /// Color filter array mosaic pattern of these samples (X-Trans by default).
+    #[serde(default, skip_serializing_if = "is_xtrans")]
+    pub cfa: Cfa,
     /// Exposure relative to the reference ([`Exposure::relative`]) the samples were taken at.
     #[serde(default = "unit_exposure")]
     pub exposure: f64,
 }
 fn is_origin(phase: &(u8, u8)) -> bool {
     *phase == (0, 0)
+}
+fn is_xtrans(cfa: &Cfa) -> bool {
+    *cfa == Cfa::XTrans
 }
 fn unit_exposure() -> f64 {
     1.
@@ -281,6 +293,7 @@ impl Default for StillRaw {
             lines: 0,
             packed12: false,
             phase: (0, 0),
+            cfa: Cfa::XTrans,
             exposure: 1.,
         }
     }
@@ -643,6 +656,14 @@ impl Sensor {
             .find(|r| r.contains(address, pitch))
             .copied()
     }
+    /// Color filter array mosaic pattern declared on this sensor.
+    pub fn cfa(&self) -> Cfa {
+        self.3
+            .as_ref()
+            .map(|c| c.cfa)
+            .or_else(|| self.7.as_ref().map(|r| r.cfa))
+            .unwrap_or_default()
+    }
     /// The last picture the still channel wrote, if any.
     pub fn still_raw(&self) -> Option<StillRaw> {
         self.0.lock().unwrap().still_raw
@@ -806,6 +827,7 @@ impl Sensor {
             lines: lines * 2,
             packed12: true,
             phase: (0, 0),
+            cfa: Cfa::XTrans,
             exposure: self.relative_exposure(),
         })
     }
@@ -854,6 +876,7 @@ impl Sensor {
             lines: lines * 2,
             packed12: false,
             phase: (0, 0),
+            cfa: still.cfa,
             exposure: self.relative_exposure(),
         })
     }
@@ -939,7 +962,15 @@ impl Sensor {
         } else if let Some((picture, still)) = self.still_unit_picture(&s, channel).zip(self.3) {
             // The still channel's own frame records the picture.
             let scene = (still.scene)(cx);
-            write_unit_lines(cx, &scene, channel, address, &picture, still.optical_black)?;
+            write_unit_lines(
+                cx,
+                &scene,
+                channel,
+                address,
+                &picture,
+                still.optical_black,
+                still.cfa,
+            )?;
         } else if let Some(readout) = self.7.filter(|r| !packed12 && height >= r.min_lines) {
             let exposure = self.relative_exposure();
             let scene = (readout.scene)(cx);
@@ -957,6 +988,7 @@ impl Sensor {
                         |levels| xtrans::Response::daylight(levels, lit),
                     )
                 },
+                readout.cfa,
             )?;
             s.record_still_raw(StillRaw {
                 address,
@@ -965,11 +997,13 @@ impl Sensor {
                 lines: height,
                 packed12: false,
                 phase: (0, 0),
+                cfa: readout.cfa,
                 exposure,
             });
             cx.log(&format!(
-                "RAW DMA channel {channel}: scene {width}x{height} X-Trans 16-bit at {address:#x} pitch \
-                 {stride:#x}, exposure {exposure:.3} x reference, optical black {left} samples / {top} lines"
+                "RAW DMA channel {channel}: scene {width}x{height} {} 16-bit at {address:#x} pitch \
+                 {stride:#x}, exposure {exposure:.3} x reference, optical black {left} samples / {top} lines",
+                readout.cfa.label()
             ));
         } else {
             let frame = s.frames[channel];
@@ -1093,6 +1127,7 @@ impl Sensor {
                 (width, lines),
                 (fields, field_of(address)),
                 response,
+                still.cfa,
             )?;
             let second = s.second_programmed && second_lines != 0;
             if second {
@@ -1103,6 +1138,7 @@ impl Sensor {
                     (second_width.min(width), second_lines),
                     (fields, 0),
                     response,
+                    still.cfa,
                 )?;
                 s.second_programmed = false;
             }
@@ -1113,6 +1149,7 @@ impl Sensor {
                 lines: lines * fields,
                 packed12: true,
                 phase: (0, 0),
+                cfa: still.cfa,
                 exposure,
             };
             (0, 0, picture, second)
@@ -1124,6 +1161,7 @@ impl Sensor {
                 address,
                 &picture,
                 still.optical_black,
+                still.cfa,
             )?;
             (left, top, picture, false)
         } else {
@@ -1135,6 +1173,7 @@ impl Sensor {
                 packed12,
                 still.optical_black,
                 response,
+                still.cfa,
             )?;
             // The second destination, when it is enabled and was programmed since it last
             // received a frame: it takes the same scene beside the first.
@@ -1158,6 +1197,7 @@ impl Sensor {
                         packed12,
                         still.optical_black,
                         response,
+                        still.cfa,
                     )?;
                     s.second_programmed = false;
                     true
@@ -1171,6 +1211,7 @@ impl Sensor {
                 lines,
                 packed12,
                 phase: (0, 0),
+                cfa: still.cfa,
                 exposure,
             };
             (left, top, picture, second)
@@ -1195,9 +1236,10 @@ impl Sensor {
         let enabled = s.image.get(&(base + 0x20)).copied().unwrap_or(0);
         cx.set_irq(irq, value & enabled & 15 != 0);
         cx.log(&format!(
-            "still RAW DMA channel {}: scene {width}x{lines} X-Trans {} at {address:#x} pitch {pitch:#x} \
+            "still RAW DMA channel {}: scene {width}x{lines} {} {} at {address:#x} pitch {pitch:#x} \
              (format code {code}), exposure {exposure:.3} x reference, optical black {left} samples / {top} lines",
             still.channel,
+            still.cfa.label(),
             if packed12 { "packed 12-bit" } else { "16-bit" }
         ));
         Ok(())
@@ -1240,11 +1282,12 @@ const CHANNEL_BASE: u64 = 0x280;
 /// The sensor command block's timing generator run word (bit 0); see
 /// [`Sensor::generator_running`].
 const GENERATOR_RUN: u64 = 0x184;
-/// Write `scene` into the frame at `address` (line pitch `pitch`) as X-Trans samples with
-/// site (0, 0) at `address`, at the X-T5 sensor response for `exposure`: 16-bit containers,
-/// or packed 12-bit lines. A 16-bit frame larger than twice the `optical_black` margins
-/// (samples on the left, lines on top) holds black there and the scene, rendered at the
-/// size of the rest, in its active area. Returns the margins used.
+/// Write `scene` into the frame at `address` (line pitch `pitch`) as `cfa` samples with
+/// site (0, 0) at `address`, at `response`: 16-bit containers, or packed 12-bit lines. A
+/// 16-bit frame larger than twice the `optical_black` margins (samples on the left, lines on
+/// top) holds black there and the scene, rendered at the size of the rest, in its active area.
+/// Returns the margins used.
+#[allow(clippy::too_many_arguments)]
 fn write_scene(
     cx: &mut Cx<'_>,
     scene: &fujimod_emulator_imaging::frame::Scene,
@@ -1253,6 +1296,7 @@ fn write_scene(
     packed12: bool,
     optical_black: (u32, u32),
     response: xtrans::Response,
+    cfa: Cfa,
 ) -> Result<(usize, usize), String> {
     let lut = response.mosaic_lut();
     let (left, top) = match optical_black {
@@ -1279,7 +1323,7 @@ fn write_scene(
         lines as usize - top,
         |y, rgb| {
             let y = y + top;
-            xtrans::mosaic_line_with(rgb, (y, left), &mut samples[2 * left..], &lut);
+            xtrans::mosaic_line_cfa(cfa, rgb, (y, left), &mut samples[2 * left..], &lut);
             let bytes = if packed12 {
                 xtrans::pack12_line(&samples, &mut packed);
                 &packed
@@ -1302,6 +1346,7 @@ fn write_unit_lines(
     address: u64,
     picture: &StillRaw,
     optical_black: (u32, u32),
+    cfa: Cfa,
 ) -> Result<(usize, usize), String> {
     let (width, lines) = (picture.width as usize, picture.lines as usize);
     let (left, top) = (optical_black.0 as usize, optical_black.1 as usize);
@@ -1327,14 +1372,15 @@ fn write_unit_lines(
             if y % 2 != parity {
                 return Ok(());
             }
-            xtrans::mosaic_line_with(rgb, (y, left), &mut samples[2 * left..], &lut);
+            xtrans::mosaic_line_cfa(cfa, rgb, (y, left), &mut samples[2 * left..], &lut);
             cx.ram_write(line_address(y), &samples)
         },
     )?;
     cx.log(&format!(
-        "RAW DMA channel {channel}: {} lines of one {width}x{lines} X-Trans 16-bit scene at {:#x} \
+        "RAW DMA channel {channel}: {} lines of one {width}x{lines} {} 16-bit scene at {:#x} \
          pitch {:#x}, written by two units",
         ["even", "odd"][parity],
+        cfa.label(),
         picture.address,
         picture.pitch
     ));
@@ -1350,6 +1396,7 @@ fn write_field(
     (width, lines): (u32, u32),
     (fields, field): (u32, u32),
     response: xtrans::Response,
+    cfa: Cfa,
 ) -> Result<(), String> {
     let lut = response.mosaic_lut();
     let mut samples = vec![0u8; width as usize * 2];
@@ -1362,7 +1409,7 @@ fn write_field(
             if y % fields as usize != field as usize {
                 return Ok(());
             }
-            xtrans::mosaic_line_with(rgb, (y, 0), &mut samples, &lut);
+            xtrans::mosaic_line_cfa(cfa, rgb, (y, 0), &mut samples, &lut);
             xtrans::pack12_line(&samples, &mut packed);
             cx.ram_write(address + pitch * (y / fields as usize) as u64, &packed)
         },
@@ -2528,6 +2575,7 @@ mod tests {
             sixteen_bit_codes: 1 << 5,
             scene: bars,
             optical_black: (6, 6),
+            cfa: Cfa::XTrans,
         });
         let (width, lines, pitch) = (24usize, 18usize, 0x40usize);
         let mut host = RecordingHost {
@@ -2806,6 +2854,7 @@ mod tests {
             sixteen_bit_codes: 1 << 5,
             scene: bars,
             optical_black: (0, 0),
+            cfa: Cfa::XTrans,
         });
         let mut host = RecordingHost {
             ram: vec![0x55; 0x200],
@@ -2934,6 +2983,7 @@ mod tests {
             sixteen_bit_codes: 1 << 5,
             scene: bars,
             optical_black: (0, 0),
+            cfa: Cfa::XTrans,
         });
         // 16 samples are 24 packed bytes; picture line pitch 26, four fields, so field pitch 104.
         let mut host = RecordingHost {
@@ -3013,6 +3063,7 @@ mod tests {
             sixteen_bit_codes: 1 << 5,
             scene: bars,
             optical_black,
+            cfa: Cfa::XTrans,
         })
         .with_interleaved_raw12(bars);
         let mut host = RecordingHost {
@@ -3068,6 +3119,7 @@ mod tests {
                     false,
                     black,
                     xtrans::Response::xt5(1.),
+                    Cfa::XTrans,
                 )
                 .unwrap();
                 assert!(host.ram == whole.ram, "units {units:x?} black {black:?}");
@@ -3146,6 +3198,7 @@ mod tests {
             optical_black: (6, 6),
             min_lines: 12,
             daylight: None,
+            cfa: Cfa::XTrans,
         });
         let (width, pitch) = (24usize, 0x40usize);
         let mut host = RecordingHost {
@@ -3204,6 +3257,91 @@ mod tests {
             (0x1000, pitch as u64, width as u32, 18, (0, 0))
         );
         assert!(host.irqs.iter().rev().find(|(i, _)| *i == 97).unwrap().1);
+    }
+
+    #[test]
+    fn a_bayer_rggb_scene_readout_writes_2x2_mosaic_with_optical_black_and_records_cfa() {
+        fn flat_rgb(_: &Cx<'_>) -> Arc<Scene> {
+            Arc::new(Scene::Picture {
+                width: 1,
+                height: 1,
+                rgb: vec![220, 130, 40],
+            })
+        }
+        let sensor = Sensor::new(
+            Some(ImageRoutes {
+                dma: Some([97, 98]),
+                timing: [102, 100],
+                line_stride: true,
+                frame_start_pulse: None,
+            }),
+            gates((0x59, 4)),
+        )
+        .with_scene_readout(SceneReadout {
+            scene: flat_rgb,
+            optical_black: (4, 4),
+            min_lines: 12,
+            daylight: None,
+            cfa: Cfa::BayerRggb,
+        });
+        let (width, lines, pitch) = (16usize, 12usize, 0x40usize);
+        let mut host = RecordingHost {
+            ram: vec![0x55; pitch * lines],
+            ram_base: 0x1000,
+            ..Default::default()
+        };
+        for (offset, value) in [
+            (0x40, 1),
+            (0x44, width as u32),
+            (0x48, lines as u32),
+            (0x50, 0x1000),
+            (0x58, pitch as u32),
+            (0x60, 1),
+        ] {
+            sensor.image_write(&mut Cx::new(&mut host, 0, 0, 0), offset, value);
+        }
+        sensor.frame_start(0);
+        sensor.frame(&mut Cx::new(&mut host, 0, 0, 0), 0).unwrap();
+
+        let sample = |y: usize, x: usize| {
+            u16::from_le_bytes([host.ram[y * pitch + 2 * x], host.ram[y * pitch + 2 * x + 1]])
+        };
+        let lut = xtrans::Response::xt5(1.).mosaic_lut();
+        for y in 0..lines {
+            for x in 0..width {
+                if y < 4 || x < 4 {
+                    assert_eq!(sample(y, x), xtrans::BLACK, "optical black ({x}, {y})");
+                } else {
+                    let expected = match (y % 2, x % 2) {
+                        (0, 0) => lut.0[0][220], // R
+                        (0, 1) => lut.0[1][130], // Gr
+                        (1, 0) => lut.0[1][130], // Gb
+                        (1, 1) => lut.0[2][40],  // B
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(sample(y, x), expected, "bayer site ({x}, {y})");
+                }
+            }
+        }
+        let picture = sensor.still_raw().unwrap();
+        assert_eq!(picture.cfa, Cfa::BayerRggb);
+        // Verify StillRaw checkpoint serialization preserves non-default CFA.
+        let encoded = serde_json::to_string(&picture).unwrap();
+        assert!(encoded.contains("bayer-rggb"), "{encoded}");
+        let decoded: StillRaw = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, picture);
+        // Active crop develops back to exact flat RGB through Bayer demosaic.
+        let raw = xtrans::Raw::new(
+            &host.ram[4 * pitch + 4 * 2..],
+            pitch,
+            width - 4,
+            lines - 4,
+            (0, 0),
+            Cfa::BayerRggb,
+        )
+        .unwrap()
+        .with_response(xtrans::Response::xt5(1.));
+        assert_eq!(raw.rgb(2, 2), [220, 130, 40]);
     }
     #[test]
     fn raw_dma_line_stride_places_each_line_and_refuses_short_strides() {
@@ -3358,6 +3496,7 @@ mod tests {
             sixteen_bit_codes: 1 << 5,
             scene: bars,
             optical_black: (0, 0),
+            cfa: Cfa::XTrans,
         });
         let mut still_host = CountingHost {
             ram_base: base_addr,

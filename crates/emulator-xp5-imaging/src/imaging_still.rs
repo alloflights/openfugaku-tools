@@ -932,13 +932,15 @@ fn pick_422(row: &[u8], shift: usize, origin: usize, crop: usize, line: &mut [u8
 }
 
 /// One RIFP still run (see the module notes) from the words `word` gives; `raw` is the
-/// still channel's last RAW. Returns the picture it wrote.
+/// still channel's last RAW and `default_cfa` is the sensor's declared color filter array
+/// when a RAW-input run has no matching still channel RAW. Returns the picture it wrote.
 pub fn rifp_run(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
 ) -> Result<YcPicture, String> {
-    rifp_run_with_lut(cx, word, raw, None)
+    rifp_run_with_lut(cx, word, raw, default_cfa, None)
 }
 
 /// One RIFP still run with an optional `0xff960000..0xff96d000` film 3D LUT memory.
@@ -946,6 +948,7 @@ pub fn rifp_run_with_lut(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     film_lut: Option<&super::colour::FilmLutMemory>,
 ) -> Result<YcPicture, String> {
     let output = u64::from(word(0x40)) | (u64::from(word(0x44) & 7) << 32);
@@ -954,6 +957,7 @@ pub fn rifp_run_with_lut(
         cx,
         &word,
         raw,
+        default_cfa,
         Some(out_pitch),
         None,
         film_lut,
@@ -1094,15 +1098,16 @@ pub fn rifp_raw_copy(
     } else {
         column / 2
     };
+    let tile = r.cfa.tile_size();
     let phase = (
-        (usize::from(r.phase.0) + (offset / r.pitch) as usize) % 6,
-        (usize::from(r.phase.1) + sample as usize) % 6,
+        (usize::from(r.phase.0) + (offset / r.pitch) as usize) % tile,
+        (usize::from(r.phase.1) + sample as usize) % tile,
     );
     let bytes = cx.ram_bytes(input, pitch * (lines - 1) + line)?;
     let window = if r.packed12 {
-        xtrans::Raw::packed12(&bytes, pitch, width, lines, phase)
+        xtrans::Raw::packed12(&bytes, pitch, width, lines, phase, r.cfa)
     } else {
-        xtrans::Raw::new(&bytes, pitch, width, lines, phase)
+        xtrans::Raw::new(&bytes, pitch, width, lines, phase, r.cfa)
     }
     .map_err(|e| format!("{geometry}: {e}"))?;
     let mut samples = vec![0u8; 2 * out.0];
@@ -1119,9 +1124,10 @@ pub fn rifp_raw_copy(
         lines: out.1 as u32,
         packed12: false,
         phase: (
-            ((phase.0 + origin.1) % 6) as u8,
-            ((phase.1 + origin.0) % 6) as u8,
+            ((phase.0 + origin.1) % r.cfa.tile_size()) as u8,
+            ((phase.1 + origin.0) % r.cfa.tile_size()) as u8,
         ),
+        cfa: r.cfa,
         exposure: r.exposure,
     };
     cx.log(&format!(
@@ -1145,9 +1151,10 @@ pub fn rifp_into_resz(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     job: &ReszJob,
 ) -> Result<(), String> {
-    rifp_into_resz_with_lut(cx, word, raw, job, None)
+    rifp_into_resz_with_lut(cx, word, raw, default_cfa, job, None)
 }
 
 /// [`rifp_into_resz`] with an optional `0xff960000..0xff96d000` film 3D LUT memory.
@@ -1155,6 +1162,7 @@ pub fn rifp_into_resz_with_lut(
     cx: &mut Cx<'_>,
     word: impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     job: &ReszJob,
     film_lut: Option<&super::colour::FilmLutMemory>,
 ) -> Result<(), String> {
@@ -1172,6 +1180,7 @@ pub fn rifp_into_resz_with_lut(
             cx,
             &word,
             raw,
+            default_cfa,
             None,
             Some(&sampling),
             film_lut,
@@ -1191,9 +1200,16 @@ pub fn rifp_into_resz_with_lut(
     }
     let (_, _, _, out) = rifp_window(&word);
     let mut stream = job.stream(cx, out)?;
-    rifp_lines(cx, &word, raw, None, None, film_lut, |cx, y, line| {
-        stream.feed(cx, y, line)
-    })?;
+    rifp_lines(
+        cx,
+        &word,
+        raw,
+        default_cfa,
+        None,
+        None,
+        film_lut,
+        |cx, y, line| stream.feed(cx, y, line),
+    )?;
     stream.finish()
 }
 
@@ -1237,10 +1253,12 @@ fn rifp_window(
 /// inline stream to RESZ. With `sampling` (a RAW run only) the output is the whole input,
 /// sampled as given, and the window words +0x24..+0x2c are not read. Returns the output size
 /// (pixels, lines).
+#[allow(clippy::too_many_arguments)]
 fn rifp_lines(
     cx: &mut Cx<'_>,
     word: &impl Fn(u64) -> u32,
     raw: Option<StillRaw>,
+    default_cfa: xtrans::Cfa,
     out_pitch: Option<usize>,
     sampling: Option<&Sampling>,
     film_lut: Option<&super::colour::FilmLutMemory>,
@@ -1276,6 +1294,7 @@ fn rifp_lines(
                         // The RAF payload starts where the RAW-to-RAW copy of the sensor frame
                         // started; taken as the first sample of this input.
                         phase: xtrans::XT5_RAF_SITE,
+                        cfa: default_cfa,
                         // The exposure of the session's last still picture, if any (a RAF this
                         // run recorded); the file's own exposure is not read.
                         exposure: raw.map_or(1., |r| r.exposure),
@@ -1342,14 +1361,15 @@ fn rifp_lines(
             ));
         }
         let sample = if packed12 { column / 3 * 2 } else { column / 2 };
+        let tile = r.cfa.tile_size();
         let phase = (
-            (usize::from(r.phase.0) + (offset / r.pitch) as usize) % 6,
-            (usize::from(r.phase.1) + sample as usize) % 6,
+            (usize::from(r.phase.0) + (offset / r.pitch) as usize) % tile,
+            (usize::from(r.phase.1) + sample as usize) % tile,
         );
         let raw = if packed12 {
-            xtrans::Raw::packed12(&bytes, pitch, width, lines, phase)
+            xtrans::Raw::packed12(&bytes, pitch, width, lines, phase, r.cfa)
         } else {
-            xtrans::Raw::new(&bytes, pitch, width, lines, phase)
+            xtrans::Raw::new(&bytes, pitch, width, lines, phase, r.cfa)
         }
         .map_err(|e| format!("{}: {e}", geometry()))?
         .with_response(xtrans::Response::xt5(r.exposure));
@@ -1654,7 +1674,13 @@ mod tests {
             ..Default::default()
         };
         let mut cx = Cx::new(&mut host, 0, 0, 0);
-        let picture = rifp_run(&mut cx, rifp_words(RAM, RAM + 0x1000), Some(raw)).unwrap();
+        let picture = rifp_run(
+            &mut cx,
+            rifp_words(RAM, RAM + 0x1000),
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         assert_eq!(
             picture,
             YcPicture {
@@ -1674,7 +1700,7 @@ mod tests {
         let mut cx = Cx::new(&mut host, 0, 0, 0);
         let words = rifp_words(RAM + 0x1000, RAM + 0x2000);
         let copy = |o| if o == 0x1c { 48 } else { words(o) };
-        rifp_run(&mut cx, copy, Some(raw)).unwrap();
+        rifp_run(&mut cx, copy, Some(raw), xtrans::Cfa::XTrans).unwrap();
         assert_eq!(
             host.ram[0x2000..0x2000 + 48 * 12],
             host.ram[0x1000..0x1000 + 48 * 12]
@@ -1682,7 +1708,7 @@ mod tests {
         // A pitch too short for the input refuses.
         let mut cx = Cx::new(&mut host, 0, 0, 0);
         let short = |o| if o == 0x1c { 32 } else { words(o) };
-        assert!(rifp_run(&mut cx, short, Some(raw)).is_err());
+        assert!(rifp_run(&mut cx, short, Some(raw), xtrans::Cfa::XTrans).is_err());
     }
 
     /// In-camera RAW conversion: the input is a RAW the still channel did not write (the RAF
@@ -1709,7 +1735,13 @@ mod tests {
         let words = rifp_words(RAM, RAM + 0x1000);
         // Mode 0x11220000 (bits 18..16 = 2): RAW input. No still picture at all.
         let raw_mode = |o| if o == 0x08 { 0x1122_0000 } else { words(o) };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), raw_mode, None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            raw_mode,
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
         assert_eq!(
             &host.ram[0x1000..0x1000 + 48],
@@ -1717,7 +1749,13 @@ mod tests {
         );
         // The same input without the RAW mode is a packed 4:2:2 copy.
         let copy = |o| if o == 0x1c { 48 } else { words(o) };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), copy, None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            copy,
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         assert_eq!(host.ram[0x1000..0x1000 + 48], host.ram[..48]);
         // Straight tone curves, evenly spaced, on all three colours: the output is the linear
         // level, darker than the declared sRGB encoding, and it follows the curve.
@@ -1739,10 +1777,22 @@ mod tests {
                 _ => words(o),
             }
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), curve(4), None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            curve(4),
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let straight = host.ram[0x1000];
         assert!(straight < y, "linear {straight} is darker than sRGB {y}");
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), curve(2), None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            curve(2),
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let half = host.ram[0x1000];
         assert!(
             (i32::from(half) - i32::from(straight) / 2).abs() <= 1,
@@ -1801,7 +1851,13 @@ mod tests {
             0x50 => pitch as u32,
             _ => programmed.get(&o).copied().unwrap_or(0),
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), words, None).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            words,
+            None,
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let mut sums = [0u64; 3];
         for y in lines / 2 - 256..lines / 2 + 256 {
             for pair in width / 4 - 128..width / 4 + 128 {
@@ -1935,7 +1991,13 @@ mod tests {
             0x50 => 24,
             o => develop_words(o),
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), develop, Some(derived)).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            develop,
+            Some(derived),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
         for line in 0..6 {
             let at = 0x2000 + line * 24;
@@ -1990,7 +2052,13 @@ mod tests {
         let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
         let words = rifp_words(RAM, RAM + 0x1000);
         let packed = |o| if o == 0x1c { pitch as u32 } else { words(o) };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), packed, Some(raw)).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            packed,
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         for line in 0..12 {
             let at = 0x1000 + line * 48;
             assert_eq!(&host.ram[at..at + 48], [y, y, cb, cr].repeat(12).as_slice());
@@ -2002,7 +2070,13 @@ mod tests {
             0x20 => 12 << 16 | 12,
             o => words(o),
         };
-        rifp_run(&mut Cx::new(&mut host, 0, 0, 0), stripe, Some(raw)).unwrap();
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            stripe,
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
         assert_eq!(
             &host.ram[0x2000..0x2000 + 24],
             [y, y, cb, cr].repeat(6).as_slice()
@@ -2013,10 +2087,162 @@ mod tests {
             0x20 => 12 << 16 | 12,
             o => words(o),
         };
-        assert!(rifp_run(&mut Cx::new(&mut host, 0, 0, 0), inside, Some(raw)).is_err());
+        assert!(
+            rifp_run(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                inside,
+                Some(raw),
+                xtrans::Cfa::XTrans,
+            )
+            .is_err()
+        );
         let words = rifp_words(RAM + 0x3000, RAM + 0x2000);
         let outside = |o| if o == 0x1c { pitch as u32 } else { words(o) };
-        assert!(rifp_run(&mut Cx::new(&mut host, 0, 0, 0), outside, Some(raw)).is_err());
+        assert!(
+            rifp_run(
+                &mut Cx::new(&mut host, 0, 0, 0),
+                outside,
+                Some(raw),
+                xtrans::Cfa::XTrans,
+            )
+            .is_err()
+        );
+    }
+
+    /// RIFP develops Bayer RGGB still RAWs (both 16-bit and packed 12-bit, including non-zero
+    /// stripes) and file RAW inputs (no prior still captured) using `Cfa::BayerRggb`.
+    #[test]
+    fn a_rifp_run_develops_bayer_rggb_raw_and_file_input() {
+        let colour = [215u8, 95, 40];
+        let [y, cb, cr] = xtrans::ycbcr_jfif(colour).map(|v| v as u8);
+        let lut = xtrans::Response::xt5(1.).mosaic_lut();
+
+        // 16-bit Bayer RGGB still RAW (24x12, pitch 64), developed from an odd-phase stripe.
+        let mut ram = vec![0u8; 0x4000];
+        for row in 0..12 {
+            xtrans::mosaic_line_cfa(
+                xtrans::Cfa::BayerRggb,
+                &colour.repeat(24),
+                (row, 0),
+                &mut ram[row * 64..row * 64 + 48],
+                &lut,
+            );
+        }
+        let mut host = RecordingHost {
+            ram_base: RAM,
+            ram,
+            ..Default::default()
+        };
+        let raw = StillRaw {
+            address: RAM,
+            pitch: 64,
+            width: 24,
+            lines: 12,
+            packed12: false,
+            cfa: xtrans::Cfa::BayerRggb,
+            ..Default::default()
+        };
+        // Start at line 1, sample 1 (byte offset 64 + 2): phase (1, 1) in 2x2 Bayer.
+        let base_words = rifp_words(RAM + 64 + 2, RAM + 0x1000);
+        let stripe = |o| match o {
+            0x20 => 8 << 16 | 12,
+            0x50 => 24,
+            o => base_words(o),
+        };
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            stripe,
+            Some(raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
+        for line in 0..8 {
+            let at = 0x1000 + line * 24;
+            assert_eq!(
+                &host.ram[at..at + 24],
+                [y, y, cb, cr].repeat(6).as_slice(),
+                "16-bit bayer line {line}"
+            );
+        }
+
+        // File RAW mode (no prior still picture at all) respects `default_cfa = BayerRggb`.
+        let file_words = rifp_words(RAM, RAM + 0x2000);
+        let file_mode = |o| {
+            if o == 0x08 {
+                0x1122_0000
+            } else {
+                file_words(o)
+            }
+        };
+        rifp_run(
+            &mut Cx::new(&mut host, 0, 0, 0),
+            file_mode,
+            None,
+            xtrans::Cfa::BayerRggb,
+        )
+        .unwrap();
+        for line in 0..12 {
+            let at = 0x2000 + line * 48;
+            assert_eq!(
+                &host.ram[at..at + 48],
+                [y, y, cb, cr].repeat(12).as_slice(),
+                "file bayer line {line}"
+            );
+        }
+
+        // Packed 12-bit Bayer RGGB still RAW.
+        let (width, pitch) = (24, 40);
+        let mut p12_ram = vec![0u8; 0x4000];
+        let mut samples = vec![0u8; 2 * width];
+        for row in 0..12 {
+            xtrans::mosaic_line_cfa(
+                xtrans::Cfa::BayerRggb,
+                &colour.repeat(width),
+                (row, 0),
+                &mut samples,
+                &lut,
+            );
+            xtrans::pack12_line(&samples, &mut p12_ram[row * pitch..row * pitch + 36]);
+        }
+        let mut p12_host = RecordingHost {
+            ram_base: RAM,
+            ram: p12_ram,
+            ..Default::default()
+        };
+        let p12_raw = StillRaw {
+            address: RAM,
+            pitch: pitch as u64,
+            width: width as u32,
+            lines: 12,
+            packed12: true,
+            cfa: xtrans::Cfa::BayerRggb,
+            ..Default::default()
+        };
+        let p12_words = rifp_words(RAM, RAM + 0x1000);
+        let packed = |o| {
+            if o == 0x1c {
+                pitch as u32
+            } else {
+                p12_words(o)
+            }
+        };
+        rifp_run(
+            &mut Cx::new(&mut p12_host, 0, 0, 0),
+            packed,
+            Some(p12_raw),
+            xtrans::Cfa::XTrans,
+        )
+        .unwrap();
+        for line in 0..12 {
+            let at = 0x1000 + line * 48;
+            let expected = [y, y, cb, cr].repeat(12);
+            for (got, want) in p12_host.ram[at..at + 48].iter().zip(&expected) {
+                assert!(
+                    got.abs_diff(*want) <= 1,
+                    "packed12 bayer line {line}: got {got}, want {want}"
+                );
+            }
+        }
     }
 
     fn resz() -> Resz {

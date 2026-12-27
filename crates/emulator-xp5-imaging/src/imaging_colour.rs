@@ -739,7 +739,8 @@ mod tests {
         for y in 0..lines {
             xtrans::mosaic_line(&rgb, y, &mut bytes[y * pitch..y * pitch + 2 * width]);
         }
-        let raw = xtrans::Raw::new(&bytes, pitch, width, lines, (0, 0)).unwrap();
+        let raw =
+            xtrans::Raw::new(&bytes, pitch, width, lines, (0, 0), xtrans::Cfa::XTrans).unwrap();
         let levels = linear_levels(&xtrans::Response::NEUTRAL);
         // The declared path through the model equals the declared development within the
         // rounding of the 14-bit intermediate.

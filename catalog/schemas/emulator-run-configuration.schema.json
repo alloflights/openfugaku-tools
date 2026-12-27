@@ -3700,6 +3700,21 @@
       ],
       "type": "object"
     },
+    "ResetSensorCfa": {
+      "description": "Color filter array mosaic pattern for a body's still sensor readout.",
+      "oneOf": [
+        {
+          "const": "x-trans",
+          "description": "Fujifilm X-Trans 6x6 color filter array.",
+          "type": "string"
+        },
+        {
+          "const": "bayer-rggb",
+          "description": "Standard 2x2 Bayer RGGB color filter array.",
+          "type": "string"
+        }
+      ]
+    },
     "ResetSensorFrame": {
       "additionalProperties": false,
       "description": "Declared sensor data of the still read-out: a profile the read-out unit\nwrites into the line count, destination and stride the firmware programmed.",
@@ -5311,6 +5326,17 @@
         "basis": {
           "description": "Declared basis.",
           "type": "string"
+        },
+        "cfa": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResetSensorCfa"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Color filter array mosaic pattern of the sensor readout; absent, X-Trans 6x6."
         },
         "file_site": {
           "description": "X-Trans site (line, sample) of the first sample of a RAW the firmware\nreads back from a RAF file (RAW CONVERSION); absent, such bands refuse.",

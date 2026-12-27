@@ -222,30 +222,6 @@ pub fn step(word: u32) -> Option<f64> {
     (shift <= 8 && fraction != 0).then(|| f64::from(1u32 << shift) * f64::from(fraction) / 4096.)
 }
 
-/// (line, sample) offset of the nearest site of each color from each site
-/// of the tile.
-fn nearest() -> [[[(i64, i64); 3]; 6]; 6] {
-    let mut offsets = [[[(0, 0); 3]; 6]; 6];
-    for (y, row) in offsets.iter_mut().enumerate() {
-        for (x, site) in row.iter_mut().enumerate() {
-            for (color, offset) in site.iter_mut().enumerate() {
-                let mut best = (i64::MAX, 0, 0);
-                for dy in -3i64..=3 {
-                    for dx in -3i64..=3 {
-                        let (sy, sx) =
-                            ((y as i64 + dy).rem_euclid(6), (x as i64 + dx).rem_euclid(6));
-                        if usize::from(XTRANS[sy as usize][sx as usize]) == color {
-                            best = best.min((dy * dy + dx * dx, dy, dx));
-                        }
-                    }
-                }
-                *offset = (best.1, best.2);
-            }
-        }
-    }
-    offsets
-}
-
 /// sRGB byte of each sample of the declared response.
 fn inverse_response() -> Vec<u8> {
     let (black, white) = (
@@ -1159,19 +1135,20 @@ pub fn live_view_color(words: &BTreeMap<u64, u32>) -> Result<FirmwareColor, Stri
 }
 
 /// Packed 4:2:2 lines (Y0 Y1 Cb Cr, `2 * width` bytes rounded up to a pair)
-/// developed from `lines` lines of little-endian u16 X-Trans samples, `stride`
-/// bytes apart, whose first sample is the tile site `phase` (line, sample),
-/// with the declared sRGB color or, given one, the film law and its white
-/// balance factors.
+/// developed from `lines` lines of little-endian u16 samples for color filter
+/// array `cfa`, `stride` bytes apart, whose first sample is the tile site
+/// `phase` (line, sample), with the declared sRGB color or, given one, the
+/// film law and its white balance factors.
 pub fn develop(
     raw: &[u8],
     stride: usize,
     lines: usize,
     width: usize,
     phase: (usize, usize),
+    cfa: fujimod_emulator_imaging::xtrans::Cfa,
     film: Option<(&Film, [u32; 3])>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    develop_with(raw, stride, lines, width, phase, film, None)
+    develop_with(raw, stride, lines, width, phase, cfa, film, None)
 }
 
 /// [`develop`] with the X-T3 firmware color (see [`FirmwareColor`]) in place
@@ -1182,9 +1159,10 @@ pub fn develop_firmware(
     lines: usize,
     width: usize,
     phase: (usize, usize),
+    cfa: fujimod_emulator_imaging::xtrans::Cfa,
     color: &FirmwareColor,
 ) -> Result<Vec<Vec<u8>>, String> {
-    develop_with(raw, stride, lines, width, phase, None, Some(color))
+    develop_with(raw, stride, lines, width, phase, cfa, None, Some(color))
 }
 
 fn develop_with(
@@ -1193,27 +1171,33 @@ fn develop_with(
     lines: usize,
     width: usize,
     phase: (usize, usize),
+    cfa: fujimod_emulator_imaging::xtrans::Cfa,
     film: Option<(&Film, [u32; 3])>,
     firmware: Option<&FirmwareColor>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    if lines < 6 || width < 6 || stride < 2 * width || raw.len() < stride * (lines - 1) + 2 * width
+    let tile = cfa.tile_size();
+    if lines < tile
+        || width < tile
+        || stride < 2 * width
+        || raw.len() < stride * (lines - 1) + 2 * width
     {
         return Err("Unsupported still development geometry".into());
     }
-    let (offsets, response) = (nearest(), inverse_response());
+    let tile_i64 = tile as i64;
+    let response = inverse_response();
     let sample = |y: i64, x: i64| {
         // Extend by whole tiles so border sites keep their color.
         let y = if y < 0 {
-            y + 6
+            y + tile_i64
         } else if y >= lines as i64 {
-            y - 6
+            y - tile_i64
         } else {
             y
         } as usize;
         let x = if x < 0 {
-            x + 6
+            x + tile_i64
         } else if x >= width as i64 {
-            x - 6
+            x - tile_i64
         } else {
             x
         } as usize;
@@ -1234,13 +1218,12 @@ fn develop_with(
     let pairs = width.div_ceil(2);
     Ok((0..lines)
         .map(|y| {
-            let row = &offsets[(y + phase.0) % 6];
             let mut line = Vec::with_capacity(4 * pairs);
             for pair in 0..pairs {
                 let mut out = [[0; 3]; 2];
                 for (i, pixel) in out.iter_mut().enumerate() {
                     let x = (2 * pair + i).min(width - 1);
-                    let site = &row[(x + phase.1) % 6];
+                    let site = cfa.nearest_offsets(y + phase.0, x + phase.1);
                     let rgb = [0, 1, 2].map(|c| sample(y as i64 + site[c].0, x as i64 + site[c].1));
                     let levels = [level(0, rgb[0]), level(1, rgb[1]), level(2, rgb[2])];
                     *pixel = match (pixels.as_mut(), firmware) {
@@ -1581,6 +1564,32 @@ pub(crate) mod tests {
         assert_eq!(live_view_toning(&BTreeMap::new()), [0.0, 0.0]);
     }
 
+    #[test]
+    fn bayer_rggb_development_recovers_exact_ycbcr() {
+        use fujimod_emulator_imaging::xtrans::{Cfa, Response, mosaic_line_cfa};
+        let (width, lines, stride) = (12usize, 8usize, 32usize);
+        let colour = [200u8, 110, 35];
+        let rgb = colour.repeat(width);
+        let lut = Response::NEUTRAL.mosaic_lut();
+        let mut raw = vec![0u8; stride * lines];
+        for y in 0..lines {
+            mosaic_line_cfa(
+                Cfa::BayerRggb,
+                &rgb,
+                (y, 0),
+                &mut raw[y * stride..y * stride + 2 * width],
+                &lut,
+            );
+        }
+        let rows = develop(&raw, stride, lines, width, (0, 0), Cfa::BayerRggb, None).unwrap();
+        let [yy, cb, cr] = ycbcr(colour).map(byte);
+        let expected = [yy, yy, cb, cr].repeat(width / 2);
+        assert_eq!(rows.len(), lines);
+        for (y, row) in rows.iter().enumerate() {
+            assert_eq!(row, &expected, "bayer row {y}");
+        }
+    }
+
     /// The two color pages' words as the X-T3 5.11 firmware programmed them
     /// for the still of a bring-up capture run (offsets within each page).
     pub(crate) fn firmware_units() -> (BTreeMap<u64, u32>, BTreeMap<u64, u32>) {
@@ -1709,9 +1718,27 @@ pub(crate) mod tests {
             .clone()
             .with_lens_shading(&shading_page(0x80, [0, 0], 0x0101_1fff, flat), 0)
             .unwrap();
-        let reference = develop_firmware(&raw, 2 * width, lines, width, (0, 0), &plain).unwrap();
+        let reference = develop_firmware(
+            &raw,
+            2 * width,
+            lines,
+            width,
+            (0, 0),
+            fujimod_emulator_imaging::xtrans::Cfa::XTrans,
+            &plain,
+        )
+        .unwrap();
         assert_eq!(
-            develop_firmware(&raw, 2 * width, lines, width, (0, 0), &unity).unwrap(),
+            develop_firmware(
+                &raw,
+                2 * width,
+                lines,
+                width,
+                (0, 0),
+                fujimod_emulator_imaging::xtrans::Cfa::XTrans,
+                &unity,
+            )
+            .unwrap(),
             reference
         );
         // A steep falloff centred on the first pixel: luma grows away from
@@ -1725,6 +1752,7 @@ pub(crate) mod tests {
             lines,
             width,
             (0, 0),
+            fujimod_emulator_imaging::xtrans::Cfa::XTrans,
             &plain.clone().with_lens_shading(&page, 0).unwrap(),
         )
         .unwrap();
@@ -1742,6 +1770,7 @@ pub(crate) mod tests {
             lines,
             width,
             (0, 0),
+            fujimod_emulator_imaging::xtrans::Cfa::XTrans,
             &plain.with_lens_shading(&page, 10).unwrap(),
         )
         .unwrap();
@@ -1884,7 +1913,8 @@ pub(crate) mod tests {
                 raw[y * stride + 2 * x..][..2].copy_from_slice(&grey.to_le_bytes());
             }
         }
-        let out = develop_firmware(&raw, stride, lines, width, (2, 2), &color).unwrap();
+        let cfa = fujimod_emulator_imaging::xtrans::Cfa::XTrans;
+        let out = develop_firmware(&raw, stride, lines, width, (2, 2), cfa, &color).unwrap();
         assert_eq!((out.len(), out[0].len()), (12, 24));
         let linear = ((u32::from(grey - black)) * 16383 / u32::from(white - black)) as u16;
         let [y, ..] = color.pixel([linear; 3]);
@@ -1894,9 +1924,9 @@ pub(crate) mod tests {
             }
         }
         // The declared path of the same RAW is untouched by the option.
-        let declared = develop(&raw, stride, lines, width, (2, 2), None).unwrap();
+        let declared = develop(&raw, stride, lines, width, (2, 2), cfa, None).unwrap();
         assert_ne!(declared, out);
-        assert!(develop_firmware(&raw, stride, lines, width + 8, (2, 2), &color).is_err());
+        assert!(develop_firmware(&raw, stride, lines, width + 8, (2, 2), cfa, &color).is_err());
     }
 
     /// The lookup table's control page as X-T4 2.12 programs it for Eterna
@@ -2336,7 +2366,8 @@ pub(crate) mod tests {
                 raw[y * stride + 2 * x..][..2].copy_from_slice(&v.to_le_bytes());
             }
         }
-        let out = develop(&raw, stride, lines, width, (2, 2), None).unwrap();
+        let cfa = fujimod_emulator_imaging::xtrans::Cfa::XTrans;
+        let out = develop(&raw, stride, lines, width, (2, 2), cfa, None).unwrap();
         assert_eq!((out.len(), out[0].len()), (12, 24));
         let [y, cb, cr] = ycbcr([255, 188, 0]);
         for line in &out {
@@ -2344,7 +2375,7 @@ pub(crate) mod tests {
                 assert_eq!(*p, [y as u8, y as u8, cb as u8, cr as u8]);
             }
         }
-        assert!(develop(&raw, stride, lines, width + 8, (2, 2), None).is_err());
+        assert!(develop(&raw, stride, lines, width + 8, (2, 2), cfa, None).is_err());
     }
 
     #[test]
@@ -2361,9 +2392,10 @@ pub(crate) mod tests {
                 raw[y * stride + 2 * x..][..2].copy_from_slice(&v.to_le_bytes());
             }
         }
-        let red = develop(&raw, stride, lines, width, (0, 0), None).unwrap();
+        let cfa = fujimod_emulator_imaging::xtrans::Cfa::XTrans;
+        let red = develop(&raw, stride, lines, width, (0, 0), cfa, None).unwrap();
         assert!(red.iter().flatten().skip(3).step_by(4).all(|&cr| cr == 255));
-        let shifted = develop(&raw, stride, lines, width, (0, 1), None).unwrap();
+        let shifted = develop(&raw, stride, lines, width, (0, 1), cfa, None).unwrap();
         assert!(
             shifted
                 .iter()
@@ -2681,7 +2713,16 @@ pub(crate) mod tests {
             }
         }
         let unity = [1 << 12; 3];
-        let out = develop(&raw, stride, lines, width, (2, 2), Some((&film, unity))).unwrap();
+        let out = develop(
+            &raw,
+            stride,
+            lines,
+            width,
+            (2, 2),
+            fujimod_emulator_imaging::xtrans::Cfa::XTrans,
+            Some((&film, unity)),
+        )
+        .unwrap();
         let [y, cb, cr] = film.develop([0, 16383, 0]);
         for line in &out {
             for p in line.as_chunks::<4>().0 {
@@ -2712,7 +2753,16 @@ pub(crate) mod tests {
         let film = film(None, &words).unwrap();
         let gray = crate::imaging::BLACK + (crate::imaging::WHITE - crate::imaging::BLACK) / 4;
         let raw: Vec<u8> = (0..12 * 12).flat_map(|_| gray.to_le_bytes()).collect();
-        let out = develop(&raw, 24, 12, 12, (0, 0), Some((&film, [r, g, b]))).unwrap();
+        let out = develop(
+            &raw,
+            24,
+            12,
+            12,
+            (0, 0),
+            fujimod_emulator_imaging::xtrans::Cfa::XTrans,
+            Some((&film, [r, g, b])),
+        )
+        .unwrap();
         assert!(out[6][2] > 140 && out[6][3] < 116, "{:?}", &out[6][..4]);
         words.remove(&0x104);
         assert!(white_balance(&words, reference).is_err());

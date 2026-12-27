@@ -2091,6 +2091,18 @@ impl Xp4KbEngine {
     }
 }
 
+/// Color filter array mosaic pattern for a body's still sensor readout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schema", schemars(rename = "ResetSensorCfa"))]
+pub enum SensorCfa {
+    /// Fujifilm X-Trans 6x6 color filter array.
+    XTrans,
+    /// Standard 2x2 Bayer RGGB color filter array.
+    BayerRggb,
+}
+
 /// The XP4 still develop from the sensor: a full-height sensor RAW DMA
 /// frame is the still picture, written from the host scene, and RECC
 /// develops its bands from the picture it recorded through the colour pages
@@ -2139,6 +2151,9 @@ pub struct Xp4StillDevelop {
     /// read-out's black from them); absent, none are written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optical_black_level: Option<u32>,
+    /// Color filter array mosaic pattern of the sensor readout; absent, X-Trans 6x6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfa: Option<SensorCfa>,
 }
 
 /// How a still develop's sensor registers set its exposure: a frame of a

@@ -232,6 +232,7 @@
 //! [`FirmwareColor::with_chroma_matrix`],
 //! [`FirmwareColor::with_luma_bands`], [`FirmwareColor::with_lut`]).
 use fujimod_emulator_devices::{Cx, Device};
+use fujimod_emulator_imaging::xtrans::Cfa;
 use fujimod_emulator_xpp::development::{
     FirmwareColor, YcLayout, develop, develop_firmware, scaled_line, size, step, y0l2_sample,
     yc_row,
@@ -299,6 +300,9 @@ pub struct Raw {
     /// source's place in the one RAW at `address`.
     #[serde(default)]
     pub frame_buffers: bool,
+    /// Color filter array mosaic pattern of the RAW (X-Trans by default).
+    #[serde(default)]
+    pub cfa: Cfa,
 }
 
 /// The words a driver uses.
@@ -827,9 +831,9 @@ pub struct Engine {
     irq: u32,
     ticks: u64,
     contract: Contract,
-    /// The X-Trans site of the first sample of a RAW read back from a RAF
-    /// file (mode 0x621000).
-    file_site: Option<(u8, u8)>,
+    /// The CFA site and filter pattern of the first sample of a RAW read back
+    /// from a RAF file (mode 0x621000).
+    file_raw: Option<((u8, u8), Cfa)>,
     /// RECC develops its still bands with the color its pages hold.
     firmware_color: bool,
     /// ... and with the tone page's white balance relative to these declared
@@ -985,7 +989,7 @@ impl Engine {
             irq,
             ticks,
             contract,
-            file_site: None,
+            file_raw: None,
             firmware_color: false,
             firmware_white_balance: None,
             firmware_luma_bands: false,
@@ -1022,7 +1026,12 @@ impl Engine {
         if self.kind != Kind::Recc {
             return Err(format!("{name} does not develop"));
         }
-        if raw.site.0 > 5 || raw.site.1 > 5 || raw.pitch < 12 || !raw.pitch.is_multiple_of(2) {
+        let tile = raw.cfa.tile_size() as u8;
+        if raw.site.0 >= tile
+            || raw.site.1 >= tile
+            || raw.pitch < 2 * u64::from(tile)
+            || !raw.pitch.is_multiple_of(2)
+        {
             return Err(format!("Invalid {name} RAW"));
         }
         self.contract.output = Output::Develop(raw);
@@ -1031,7 +1040,7 @@ impl Engine {
     /// RECC develops its still passes from the still picture `sensor` last
     /// recorded that holds a pass's source (opt-in; the sensor's scene
     /// read-out, `fujimod_emulator_sensor_input::sensor::SceneReadout`): its
-    /// address, pitch and X-Trans site replace a declared [`Raw`], so the
+    /// address, pitch and CFA site replace a declared [`Raw`], so the
     /// wiring names no firmware buffer. A source in no recorded picture, and
     /// a movie band, refuse.
     pub fn developing_from_sensor(
@@ -1043,22 +1052,24 @@ impl Engine {
             pitch: 12,
             site: (0, 0),
             frame_buffers: false,
+            cfa: Cfa::XTrans,
         })?;
         engine.sensor = Some(sensor);
         Ok(engine)
     }
     /// A developing RECC also develops the bands of a RAW read back from a RAF
     /// file (mode 0x621000), whose first sample at +0x0c is at the declared
-    /// X-Trans `site` (opt-in, see the module notes).
-    pub fn file_raw(mut self, site: (u8, u8)) -> Result<Self, String> {
+    /// `site` for color filter array `cfa` (opt-in, see the module notes).
+    pub fn file_raw(mut self, site: (u8, u8), cfa: Cfa) -> Result<Self, String> {
         let name = self.contract.name;
         if !matches!(self.contract.output, Output::Develop(_)) {
             return Err(format!("{name} file RAW needs a declared RAW"));
         }
-        if site.0 > 5 || site.1 > 5 {
+        let tile = cfa.tile_size() as u8;
+        if site.0 >= tile || site.1 >= tile {
             return Err(format!("Invalid {name} file RAW site"));
         }
-        self.file_site = Some(site);
+        self.file_raw = Some((site, cfa));
         Ok(self)
     }
     /// A developing RECC develops its still bands with the color of its two
@@ -1244,8 +1255,8 @@ impl Engine {
             _ => address,
         }
     }
-    /// The X-Trans site of a pass's first RAW sample.
-    fn site(&self, raw: Raw, source: u64, pitch: u64) -> Result<(usize, usize), String> {
+    /// The tile site and color filter array of a pass's first RAW sample.
+    fn site(&self, raw: Raw, source: u64, pitch: u64) -> Result<((usize, usize), Cfa), String> {
         let name = self.contract.name;
         let raw = match &self.sensor {
             None => raw,
@@ -1262,6 +1273,7 @@ impl Engine {
                     pitch: picture.pitch,
                     site: picture.phase,
                     frame_buffers: false,
+                    cfa: picture.cfa,
                 }
             }
         };
@@ -1270,9 +1282,13 @@ impl Engine {
             .checked_sub(raw.address)
             .filter(|_| pitch == raw.pitch)
             .ok_or_else(|| format!("{name} source {source:#x} is not in the declared RAW"))?;
+        let tile = raw.cfa.tile_size();
         Ok((
-            (usize::from(raw.site.0) + (offset / pitch) as usize) % 6,
-            (usize::from(raw.site.1) + (offset % pitch / 2) as usize) % 6,
+            (
+                (usize::from(raw.site.0) + (offset / pitch) as usize) % tile,
+                (usize::from(raw.site.1) + (offset % pitch / 2) as usize) % tile,
+            ),
+            raw.cfa,
         ))
     }
     /// One band of the 4K movie (mode 0x422000 or 0x642000, see the module
@@ -1319,15 +1335,19 @@ impl Engine {
         }
         let buffer = address(0x10, 0x0c);
         let source = buffer + line0 * spitch + 2 * column;
-        let phase = if raw.frame_buffers {
+        let (phase, cfa) = if raw.frame_buffers {
             if buffer < raw.address || spitch != raw.pitch {
                 return Err(format!(
                     "{name} buffer {buffer:#x} is not a declared RAW frame buffer"
                 ));
             }
+            let tile = raw.cfa.tile_size();
             (
-                (usize::from(raw.site.0) + line0 as usize) % 6,
-                (usize::from(raw.site.1) + column as usize) % 6,
+                (
+                    (usize::from(raw.site.0) + line0 as usize) % tile,
+                    (usize::from(raw.site.1) + column as usize) % tile,
+                ),
+                raw.cfa,
             )
         } else {
             self.site(raw, source, spitch)?
@@ -1342,6 +1362,7 @@ impl Engine {
             count as usize,
             window as usize,
             phase,
+            cfa,
             None,
         )?;
         let line = |j: u64| scaled_line(&developed[raw_line(j)], window as usize, width as usize);
@@ -1375,15 +1396,20 @@ impl Engine {
                 let (lines, width) = (band >> 16, band & 0xffff);
                 let start = word(0x1c) >> 16;
                 let source = address(0x10, 0x0c) + start * pitch;
-                let phase = if mode == 0x0062_1000 {
-                    // A RAW read back from a file: its site from the first
-                    // sample at +0x0c, not from the sensor's RAW.
-                    let (line, sample) = self.file_site.ok_or_else(|| {
+                let (phase, cfa) = if mode == 0x0062_1000 {
+                    // A RAW read back from a file: its site and CFA come from
+                    // the body's declared file RAW layout, not from the last
+                    // sensor picture.
+                    let ((line, sample), cfa) = self.file_raw.ok_or_else(|| {
                         format!("{name} band from a file RAW needs its declared site")
                     })?;
+                    let tile = cfa.tile_size();
                     (
-                        (usize::from(line) + start as usize) % 6,
-                        usize::from(sample),
+                        (
+                            (usize::from(line) + start as usize) % tile,
+                            usize::from(sample) % tile,
+                        ),
+                        cfa,
                     )
                 } else {
                     self.site(raw, source, pitch)?
@@ -1439,9 +1465,9 @@ impl Engine {
                     if self.firmware_shared_stage {
                         color = color.with_shared_stage(&self.page_words(SHARED_PAGE));
                     }
-                    develop_firmware(&bytes, pitch, lines, width, phase, &color)?
+                    develop_firmware(&bytes, pitch, lines, width, phase, cfa, &color)?
                 } else {
-                    develop(&bytes, pitch, lines, width, phase, None)?
+                    develop(&bytes, pitch, lines, width, phase, cfa, None)?
                 };
                 (word(0x54) >> 16, rows)
             }
@@ -1796,6 +1822,7 @@ impl Device for Engine {
 mod tests {
     use super::*;
     use fujimod_emulator_devices::test_host::recording::RecordingHost;
+    use fujimod_emulator_xpp::development::{develop, develop_firmware};
 
     const BASE: u64 = 0xfff6f000;
     const IRQ: u32 = 134;
@@ -2396,6 +2423,7 @@ mod tests {
         pitch: 64,
         site: (5, 1),
         frame_buffers: false,
+        cfa: Cfa::XTrans,
     };
 
     fn raw_samples() -> Vec<u8> {
@@ -2459,8 +2487,8 @@ mod tests {
         // Sites: line (5 + 1) % 6 = 0, sample (1 + 2) % 6 = 3, and the second
         // band 6 lines on, the same site. Each band develops on its own.
         let raw = raw_samples();
-        let mut expected = develop(&raw[64 + 4..], 64, 6, 12, (0, 3), None).unwrap();
-        expected.extend(develop(&raw[7 * 64 + 4..], 64, 6, 12, (0, 3), None).unwrap());
+        let mut expected = develop(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, None).unwrap();
+        expected.extend(develop(&raw[7 * 64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, None).unwrap());
         for (y, row) in expected.iter().enumerate() {
             let at = 0x1000 + (2 + y) * 48 + 8;
             assert_eq!(h.ram[at..at + 24], row[..], "band line {y}");
@@ -2566,7 +2594,8 @@ mod tests {
             (0x70, 0x1800),
             (0x80, 48),
         ];
-        let developed = |site| develop(&h.ram[0x1040..], 64, 6, 12, site, None).unwrap();
+        let developed =
+            |site| develop(&h.ram[0x1040..], 64, 6, 12, site, Cfa::XTrans, None).unwrap();
         // Source site (5 + 1, 1 + 2); the address alone, 0x1040 into the
         // RAW, would give (5 + 65, 1 + 0).
         let (source, address) = (developed((0, 3)), developed((4, 1)));
@@ -2686,6 +2715,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_recc_developing_from_a_bayer_rggb_sensor_produces_accurate_colors() {
+        use fujimod_emulator_imaging::xtrans::{Response, mosaic_line_cfa, ycbcr_jfif};
+        use fujimod_emulator_sensor_input::sensor::{Gates, Sensor, StillRaw};
+
+        let sensor = Sensor::new(None, Gates::default());
+        let (width, lines, pitch) = (16usize, 8usize, 64usize);
+        let colour = [210u8, 120, 45];
+        let rgb = colour.repeat(width);
+        let lut = Response::NEUTRAL.mosaic_lut();
+        let mut h = RecordingHost {
+            ram: vec![0; 0x2000],
+            ..Default::default()
+        };
+        for y in 0..lines {
+            mosaic_line_cfa(
+                Cfa::BayerRggb,
+                &rgb,
+                (y, 0),
+                &mut h.ram[y * pitch..y * pitch + 2 * width],
+                &lut,
+            );
+        }
+        sensor.record_derived_raw(StillRaw {
+            address: 0,
+            pitch: pitch as u64,
+            width: width as u32,
+            lines: lines as u32,
+            phase: (0, 0),
+            cfa: Cfa::BayerRggb,
+            ..Default::default()
+        });
+        let mut engine = Engine::new(Kind::Recc, RECC, RECC_IRQ, 20)
+            .unwrap()
+            .developing_from_sensor(sensor)
+            .unwrap();
+        let pass_words = [
+            (0x08, 0x0062_0000),
+            (0x0c, 0),
+            (0x14, pitch as u32),
+            (0x18, ((lines as u32) << 16) | width as u32),
+            (0x1c, 0),
+            (0x54, 0),
+            (0x70, 0x1000),
+            (0x80, (width * 2) as u32),
+        ];
+        assert_eq!(recc_pass(&mut engine, &mut h, &pass_words), None);
+        let expected = ycbcr_jfif(colour).map(|v| v.clamp(0, 255) as u8);
+        let expected_pair = [expected[0], expected[0], expected[1], expected[2]];
+        for y in 0..lines {
+            let row = &h.ram[0x1000 + y * width * 2..0x1000 + (y + 1) * width * 2];
+            assert_eq!(row, expected_pair.repeat(width / 2), "row {y}");
+        }
+    }
+
     /// A select 1 output stands for its source only until the sensor writes the
     /// next picture into the same buffer, also when no copy pass ran between.
     #[test]
@@ -2760,10 +2844,10 @@ mod tests {
             ..Default::default()
         };
         h.ram[0x1400..0x1400 + 16 * 64].copy_from_slice(&raw);
-        let mut e = developing_recc().file_raw((5, 3)).unwrap();
+        let mut e = developing_recc().file_raw((5, 3), Cfa::XTrans).unwrap();
         assert_eq!(recc_pass(&mut e, &mut h, &file(1)), None);
         // Site: line (5 + 1) % 6 = 0, sample 3, from file line 1 + 1.
-        let expected = develop(&raw[2 * 64 + 4..], 64, 6, 12, (0, 3), None).unwrap();
+        let expected = develop(&raw[2 * 64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, None).unwrap();
         for (y, row) in expected.iter().enumerate() {
             let at = 0x1000 + (3 + y) * 48 + 8;
             assert_eq!(h.ram[at..at + 24], row[..], "band line {y}");
@@ -2780,7 +2864,7 @@ mod tests {
         for mode in [0x0062_2000u32, 0x0062_3000] {
             let mut words = file(0);
             words.push((0x08, mode));
-            let mut e = developing_recc().file_raw((5, 3)).unwrap();
+            let mut e = developing_recc().file_raw((5, 3), Cfa::XTrans).unwrap();
             let refusal = recc_pass(&mut e, &mut h, &words);
             assert!(
                 refusal
@@ -2791,12 +2875,68 @@ mod tests {
         }
         let error = Engine::new(Kind::Recc, RECC, RECC_IRQ, 20)
             .unwrap()
-            .file_raw((0, 0))
+            .file_raw((0, 0), Cfa::XTrans)
             .err();
         assert!(error.is_some_and(|e| e.contains("needs a declared RAW")));
         for site in [(6, 0), (0, 6)] {
-            let error = developing_recc().file_raw(site).err();
+            let error = developing_recc().file_raw(site, Cfa::XTrans).err();
             assert!(error.is_some_and(|e| e.contains("Invalid")), "{site:?}");
+        }
+        for site in [(2, 0), (0, 2)] {
+            let error = developing_recc().file_raw(site, Cfa::BayerRggb).err();
+            assert!(error.is_some_and(|e| e.contains("Invalid")), "{site:?}");
+        }
+    }
+
+    /// A Bayer body develops a file RAW (mode 0x621000) as Bayer even when no
+    /// still picture has been captured in the session yet.
+    #[test]
+    fn a_bayer_file_raw_band_develops_without_a_prior_capture() {
+        use fujimod_emulator_imaging::xtrans::{Response, mosaic_line_cfa, ycbcr_jfif};
+        use fujimod_emulator_sensor_input::sensor::{Gates, Sensor};
+        let (width, lines, pitch) = (12usize, 8usize, 32usize);
+        let colour = [215u8, 95, 40];
+        let rgb = colour.repeat(width);
+        let lut = Response::NEUTRAL.mosaic_lut();
+        let mut h = RecordingHost {
+            ram: vec![0; 0x3000],
+            ..Default::default()
+        };
+        // File RAW stored at 0x400 with first sample at site (1, 1); band starts at line 1.
+        for y in 0..lines + 2 {
+            mosaic_line_cfa(
+                Cfa::BayerRggb,
+                &rgb,
+                (y + 1, 1),
+                &mut h.ram[0x400 + y * pitch..0x400 + y * pitch + 2 * width],
+                &lut,
+            );
+        }
+        // Sensor has no recorded still_raw() at all.
+        let sensor = Sensor::new(None, Gates::default());
+        assert!(sensor.still_raw().is_none());
+        let mut engine = Engine::new(Kind::Recc, RECC, RECC_IRQ, 20)
+            .unwrap()
+            .developing_from_sensor(sensor)
+            .unwrap()
+            .file_raw((1, 1), Cfa::BayerRggb)
+            .unwrap();
+        let pass_words = [
+            (0x08, 0x0062_1000),
+            (0x0c, 0x400),
+            (0x14, pitch as u32),
+            (0x18, ((lines as u32) << 16) | width as u32),
+            (0x1c, 1 << 16),
+            (0x54, 0),
+            (0x70, 0x1000),
+            (0x80, (width * 2) as u32),
+        ];
+        assert_eq!(recc_pass(&mut engine, &mut h, &pass_words), None);
+        let expected = ycbcr_jfif(colour).map(|v| v.clamp(0, 255) as u8);
+        let expected_pair = [expected[0], expected[0], expected[1], expected[2]];
+        for y in 0..lines {
+            let row = &h.ram[0x1000 + y * width * 2..0x1000 + (y + 1) * width * 2];
+            assert_eq!(row, expected_pair.repeat(width / 2), "bayer file row {y}");
         }
     }
 
@@ -3047,7 +3187,7 @@ mod tests {
     fn a_movie_band_writes_y0l2_rows_or_lines_scaled_by_three_quarters() {
         let raw = raw_samples();
         // Band line j reads RAW line j * 8 / 6: 7 lines from site (0, 3).
-        let developed = develop(&raw[64 + 4..], 64, 7, 8, (0, 3), None).unwrap();
+        let developed = develop(&raw[64 + 4..], 64, 7, 8, (0, 3), Cfa::XTrans, None).unwrap();
         let luma = |j: usize, x: usize| {
             let s = x * 8 / 6;
             developed[j * 8 / 6][s / 2 * 4 + s % 2]
@@ -3119,7 +3259,7 @@ mod tests {
     #[test]
     fn a_movie_band_reads_its_source_window_from_a_column() {
         let raw = raw_samples();
-        let developed = develop(&raw[64 + 8..], 64, 7, 8, (0, 5), None).unwrap();
+        let developed = develop(&raw[64 + 8..], 64, 7, 8, (0, 5), Cfa::XTrans, None).unwrap();
         let luma = |j: usize, x: usize| {
             let s = x * 8 / 6;
             developed[j * 8 / 6][s / 2 * 4 + s % 2]
@@ -3173,7 +3313,7 @@ mod tests {
     fn a_movie_band_in_a_frame_buffer_takes_its_site_from_its_window() {
         let raw = raw_samples();
         // Buffer at 0x400, window line 1, column 2: site (5 + 1, 1 + 2).
-        let developed = develop(&raw[64 + 4..], 64, 7, 8, (0, 3), None).unwrap();
+        let developed = develop(&raw[64 + 4..], 64, 7, 8, (0, 3), Cfa::XTrans, None).unwrap();
         let mut words = movie_band(3, 32);
         words.retain(|&(o, _)| !matches!(o, 0x08 | 0x0c | 0x1c));
         words.extend([(0x08, 0x0064_2000), (0x0c, 0x400), (0x1c, 1 << 16 | 2)]);
@@ -3334,8 +3474,9 @@ mod tests {
             &ycbcr.iter().copied().collect(),
         )
         .unwrap();
-        let expected = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
-        let declared = develop(&raw[64 + 4..], 64, 6, 12, (0, 3), None).unwrap();
+        let expected =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
+        let declared = develop(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, None).unwrap();
         assert_ne!(expected, declared);
         for (mut e, rows) in [
             (firmware_color_recc(), &expected),
@@ -3387,9 +3528,11 @@ mod tests {
         programmed.extend(gains);
         let color =
             FirmwareColor::from_words(&programmed, &ycbcr.iter().copied().collect()).unwrap();
-        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let plain =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         let color = color.with_white_balance(&programmed, reference).unwrap();
-        let balanced = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let balanced =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         assert_ne!(balanced, plain);
         let balancing = || {
             firmware_color_recc()
@@ -3466,10 +3609,12 @@ mod tests {
             })
             .collect();
         let color = FirmwareColor::from_words(&tone, &ycbcr).unwrap();
-        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let plain =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         let switched = lut_control(1);
         let color = color.with_lut(&nodes, &switched).unwrap();
-        let swapped = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let swapped =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         assert_ne!(swapped, plain);
         let with_lut = || firmware_color_recc().firmware_lut().unwrap();
         assert!(
@@ -3534,9 +3679,11 @@ mod tests {
         programmed.extend(bands);
         let color =
             FirmwareColor::from_words(&tone.iter().copied().collect(), &programmed).unwrap();
-        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let plain =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         let color = color.with_luma_bands(&programmed);
-        let banded = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let banded =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         assert_ne!(banded, plain);
         let banding = || firmware_color_recc().firmware_luma_bands().unwrap();
         // Bands programmed: the banded band. Bands absent, or the option
@@ -3587,9 +3734,11 @@ mod tests {
         programmed.extend(matrix);
         let color =
             FirmwareColor::from_words(&tone.iter().copied().collect(), &programmed).unwrap();
-        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let plain =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         let color = color.with_chroma_matrix(&programmed);
-        let mixed = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let mixed =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         assert_ne!(mixed, plain);
         // A monochrome film's switches and zero matrix: the engine keeps no
         // zero word, and the band develops with neutral chroma.
@@ -3599,7 +3748,8 @@ mod tests {
         let color = FirmwareColor::from_words(&tone.iter().copied().collect(), &zero)
             .unwrap()
             .with_chroma_matrix(&zero);
-        let grey = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let grey =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         for row in &grey {
             let (pixels, _) = row.as_chunks::<4>();
             assert!(pixels.iter().all(|p| p[2] == 128 && p[3] == 128));
@@ -3660,8 +3810,10 @@ mod tests {
             .clone()
             .with_lens_shading(&page.iter().copied().collect(), 3)
             .unwrap();
-        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
-        let expected = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &shaded).unwrap();
+        let plain =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
+        let expected =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &shaded).unwrap();
         assert_ne!(expected, plain);
         let mut band = band(0);
         band.retain(|&(o, _)| o != 0x54);
@@ -3714,9 +3866,11 @@ mod tests {
         programmed.extend(window);
         let color =
             FirmwareColor::from_words(&tone.iter().copied().collect(), &programmed).unwrap();
-        let plain = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let plain =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         let color = color.with_hue_window(&programmed).unwrap();
-        let boosted = develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), &color).unwrap();
+        let boosted =
+            develop_firmware(&raw[64 + 4..], 64, 6, 12, (0, 3), Cfa::XTrans, &color).unwrap();
         assert_ne!(boosted, plain);
         // Luma unchanged; the reds (pairs whose mean Cr is above 128) only
         // move further from grey.

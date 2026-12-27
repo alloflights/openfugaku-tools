@@ -635,7 +635,7 @@ impl Scene {
         })?;
         Ok(Self::sensor(width, height, &rgb, response))
     }
-    fn planes(&self, columns: usize, rows: usize, ae: bool) -> Vec<u8> {
+    fn planes(&self, columns: usize, rows: usize, ae: bool, cfa: xtrans::Cfa) -> Vec<u8> {
         let mut bytes = vec![0; 0x1000];
         // The scene spans the configured grid, not the unused 16x16 padding.
         // Equal green channels are a virtual Bayer sampling choice.
@@ -660,7 +660,10 @@ impl Scene {
                 }
                 for (plane, channel) in [0, 1, 2, 1].into_iter().enumerate() {
                     let samples = if ae {
-                        self.ae_cell_area * [2, 5, 2, 5][plane] / 9
+                        match cfa {
+                            xtrans::Cfa::XTrans => self.ae_cell_area * [2, 5, 2, 5][plane] / 9,
+                            xtrans::Cfa::BayerRggb => self.ae_cell_area / 4,
+                        }
                     } else {
                         self.samples_per_cell
                     };
@@ -706,6 +709,8 @@ pub struct Statistics {
     /// The sensor exposure the focus planes measure the host scene through while the colour
     /// planes keep a declared scene ([`Statistics::with_focus_scene`]).
     focus_exposure: Option<ExposureHandle>,
+    /// Color filter array mosaic pattern for per-channel AE site weighting (X-Trans by default).
+    cfa: xtrans::Cfa,
 }
 impl Statistics {
     /// Statistics whose SRAM is plain guest memory rather than a device window.
@@ -745,7 +750,14 @@ impl Statistics {
             cell_samples: None,
             still_cells: None,
             focus_exposure: None,
+            cfa: xtrans::Cfa::XTrans,
         })
+    }
+
+    /// Select the sensor color filter array used to split AE cell samples across R/G/B planes.
+    pub fn with_cfa(mut self, cfa: xtrans::Cfa) -> Self {
+        self.cfa = cfa;
+        self
     }
 
     /// Let the focus planes ([`Planes::FocusCells`], [`Planes::FocusLevels`],
@@ -884,9 +896,9 @@ impl Statistics {
                         _ => samples,
                     };
                 }
-                scene.planes(columns, rows, ae || self.cell_samples.is_some())
+                scene.planes(columns, rows, ae || self.cell_samples.is_some(), self.cfa)
             }
-            (_, None) => s.scene.planes(columns, rows, ae),
+            (_, None) => s.scene.planes(columns, rows, ae, self.cfa),
         };
         if matches!(planes, Planes::Rgb | Planes::Ae) {
             bytes.truncate(0xc00);
@@ -1056,9 +1068,18 @@ mod tests {
             signal_shift: 0,
             ..Default::default()
         };
-        assert_eq!(word(&scene.planes(1, 1, false), 0, 0, 0), 200);
-        assert_eq!(word(&scene.planes(7, 7, false), 0, 1, 1), 1200);
-        assert_eq!(word(&scene.planes(7, 7, false), 0, 6, 6), 0);
+        assert_eq!(
+            word(&scene.planes(1, 1, false, xtrans::Cfa::XTrans), 0, 0, 0),
+            200
+        );
+        assert_eq!(
+            word(&scene.planes(7, 7, false, xtrans::Cfa::XTrans), 0, 1, 1),
+            1200
+        );
+        assert_eq!(
+            word(&scene.planes(7, 7, false, xtrans::Cfa::XTrans), 0, 6, 6),
+            0
+        );
     }
     #[test]
     fn subpixel_cells_preserve_rgb_and_padding() {
@@ -1069,7 +1090,7 @@ mod tests {
             signal_shift: 0,
             ..Scene::default()
         };
-        let bytes = scene.planes(7, 7, false);
+        let bytes = scene.planes(7, 7, false, xtrans::Cfa::XTrans);
         assert_eq!(
             [
                 word(&bytes, 0, 6, 6),
@@ -1094,7 +1115,7 @@ mod tests {
             xtrans::Response::daylight([302, 617, 486], 1.),
         );
         scene.ae_cell_area = 756;
-        let bytes = scene.planes(16, 16, true);
+        let bytes = scene.planes(16, 16, true, xtrans::Cfa::XTrans);
         let signal = |plane: usize, count: u32| {
             f64::from(word(&bytes, plane, 3, 3) - 1024 * count) / f64::from(count)
         };
@@ -1108,7 +1129,7 @@ mod tests {
     }
     #[test]
     fn ae_xtrans_counts_include_black_pedestal() {
-        let bytes = Scene::default().planes(16, 16, true);
+        let bytes = Scene::default().planes(16, 16, true, xtrans::Cfa::XTrans);
         assert_eq!(
             [
                 word(&bytes, 0, 0, 0),
@@ -1116,6 +1137,17 @@ mod tests {
                 word(&bytes, 2, 0, 0)
             ],
             [9216 * 2080, 9216 * 5200, 9216 * 2080]
+        );
+        // Bayer RGGB splits AE cell samples equally across R, Gr, B, Gb (1/4 each).
+        let bayer = Scene::default().planes(16, 16, true, xtrans::Cfa::BayerRggb);
+        assert_eq!(
+            [
+                word(&bayer, 0, 0, 0),
+                word(&bayer, 1, 0, 0),
+                word(&bayer, 2, 0, 0),
+                word(&bayer, 3, 0, 0),
+            ],
+            [9216 * 2340; 4]
         );
     }
     /// The sensor scene: doubling the exposure doubles the signal above the pedestal; green
@@ -1127,7 +1159,12 @@ mod tests {
         let cell = |exposure: f64, plane: usize| {
             let scene = Scene::sensor(16, 16, &grey, xtrans::Response::xt5(exposure));
             let samples = f64::from(scene.ae_cell_area * [2, 5, 2, 5][plane] / 9);
-            f64::from(word(&scene.planes(16, 16, true), plane, 3, 3)) / samples
+            f64::from(word(
+                &scene.planes(16, 16, true, xtrans::Cfa::XTrans),
+                plane,
+                3,
+                3,
+            )) / samples
         };
         let (one, two) = (cell(1., 1), cell(2., 1));
         assert!(
@@ -1147,7 +1184,10 @@ mod tests {
         let white = vec![255u8; 16 * 16 * 3];
         let clipped = Scene::sensor(16, 16, &white, xtrans::Response::xt5(8.));
         let samples = clipped.samples_per_cell;
-        assert_eq!(word(&clipped.planes(1, 1, false), 1, 0, 0), 16383 * samples);
+        assert_eq!(
+            word(&clipped.planes(1, 1, false, xtrans::Cfa::XTrans), 1, 0, 0),
+            16383 * samples
+        );
     }
     /// While the sensor reads out a still picture, colour cells sum the still cell count; live
     /// frames keep the live count.
@@ -1236,7 +1276,10 @@ mod tests {
             black_level: 0,
             ..Scene::default()
         };
-        assert_eq!(word(&scene.planes(1, 1, false), 0, 0, 0), 16383);
+        assert_eq!(
+            word(&scene.planes(1, 1, false, xtrans::Cfa::XTrans), 0, 0, 0),
+            16383
+        );
     }
 
     /// Focus frame: vertical bars give contrast in every band and every cell, a larger blur

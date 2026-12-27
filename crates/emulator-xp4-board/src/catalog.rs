@@ -1193,6 +1193,7 @@ impl Catalog {
                 "still_statistics_cell_samples",
                 "sensor_exposure",
                 "optical_black_level",
+                "cfa",
             ] {
                 if !declared[key].is_null() {
                     scene[key] = declared[key].clone();
@@ -1210,6 +1211,9 @@ impl Catalog {
                 if develop && engine.as_str() == Some("recc") {
                     if declared["file_site"].is_array() {
                         row["file_raw_site"] = declared["file_site"].clone();
+                    }
+                    if !declared["cfa"].is_null() {
+                        row["file_raw_cfa"] = declared["cfa"].clone();
                     }
                     for flag in [
                         "raw_from_sensor",

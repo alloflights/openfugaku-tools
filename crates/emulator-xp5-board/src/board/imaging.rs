@@ -173,6 +173,7 @@ pub fn register_all(
                 Some(w) => still_optical_black(&w.options)?,
                 None => STILL_OPTICAL_BLACK,
             },
+            cfa: sensor::Cfa::XTrans,
         })
     } else {
         sensor

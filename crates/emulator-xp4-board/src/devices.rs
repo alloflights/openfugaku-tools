@@ -1149,7 +1149,11 @@ impl Devices {
             model = model.developing_from_sensor(sensor)?;
         }
         if let Some(site) = wiring.file_raw_site {
-            model = model.file_raw(site)?;
+            let cfa = wiring
+                .file_raw_cfa
+                .or_else(|| wiring.raw.map(|r| r.cfa))
+                .unwrap_or_default();
+            model = model.file_raw(site, cfa)?;
         }
         if wiring.firmware_color {
             model = model.firmware_color()?;
@@ -1472,6 +1476,7 @@ impl Devices {
                 optical_black: scene.optical_black,
                 min_lines: scene.min_lines,
                 daylight: scene.sensor_daylight,
+                cfa: scene.cfa,
             }),
             None => sensor,
         };
@@ -1547,7 +1552,8 @@ impl Devices {
             if let Some(scene) = &still_scene {
                 statistics = statistics
                     .with_sensor_scene(shared_sensor.exposure())
-                    .with_sensor_response(scene.sensor_daylight, scene.statistics_cell_samples);
+                    .with_sensor_response(scene.sensor_daylight, scene.statistics_cell_samples)
+                    .with_cfa(scene.cfa);
                 if let Some(samples) = scene.still_statistics_cell_samples {
                     statistics = statistics.with_still_cells(shared_sensor.clone(), samples);
                 }
